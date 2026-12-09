@@ -15,10 +15,15 @@ from .exceptions import (
     ResourceError,
     ResourceInvalid,
     ResourceUnavailable,
+    UsageError,
+    WorkerError,
 )
 from .http import Request, RequestFailure, Response
 from .item import Item
+from .log import SpiderLoggerAdapter, configure_logging, log_stats
+from .logformatter import LogFormatter
 from .outcomes import ResourceOutcome
+from .protocols import DownloaderMiddleware, ItemPipeline, SpiderMiddleware
 from .queue import (
     MemoryRequestQueue,
     MemoryTaskQueue,
@@ -30,15 +35,18 @@ from .queue import (
     TaskQueue,
 )
 from .resources import (
-    ImportReport,
     LeaseHandle,
-    PoolHandle,
-    ResourceRuntime,
+    ManagedPool,
+    PurserRuntime,
+    RemotePool,
     WorkerSession,
 )
 from .settings import Settings
 from .signals import (
     ITEM_SCRAPED,
+    REQUEST_FAILED,
+    REQUEST_RECEIVED,
+    REQUEST_SUCCEEDED,
     SESSION_CLOSED,
     SESSION_OPENED,
     SPIDER_CLOSED,
@@ -61,27 +69,43 @@ from .spider import (
 from .stats import Stats
 from .task import Task
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
+    "ITEM_SCRAPED",
+    "REQUEST_FAILED",
+    "REQUEST_RECEIVED",
+    "REQUEST_SUCCEEDED",
+    "SESSION_CLOSED",
+    "SESSION_OPENED",
+    "SPIDER_CLOSED",
+    "SPIDER_OPENED",
+    "TASK_FAILED",
+    "TASK_RECEIVED",
+    "TASK_SUCCEEDED",
+    "WORKER_STARTED",
+    "WORKER_STOPPED",
     "AsyncSpider",
     "CloseSpider",
     "ConfigError",
     "CrawlerEngine",
-    "ITEM_SCRAPED",
+    "DownloaderMiddleware",
     "IgnoreRequest",
-    "ImportReport",
     "Item",
+    "ItemPipeline",
     "LeaseHandle",
+    "LogFormatter",
+    "ManagedPool",
     "MemoryRequestQueue",
     "MemoryTaskQueue",
     "MultiProcessSpider",
     "MultiThreadSpider",
     "PcrawlError",
-    "PoolHandle",
+    "PurserRuntime",
     "QueueError",
     "RedisRequestQueue",
     "RedisTaskQueue",
+    "RemotePool",
     "Request",
     "RequestFailure",
     "RequestQueue",
@@ -89,26 +113,22 @@ __all__ = [
     "ResourceError",
     "ResourceInvalid",
     "ResourceOutcome",
-    "ResourceRuntime",
     "ResourceUnavailable",
     "Response",
-    "SESSION_CLOSED",
-    "SESSION_OPENED",
-    "SPIDER_CLOSED",
-    "SPIDER_OPENED",
     "Settings",
     "SharedMemoryRequestQueue",
     "SharedMemoryTaskQueue",
     "SignalManager",
     "Spider",
     "SpiderContext",
+    "SpiderLoggerAdapter",
+    "SpiderMiddleware",
     "Stats",
-    "TASK_FAILED",
-    "TASK_RECEIVED",
-    "TASK_SUCCEEDED",
     "Task",
     "TaskQueue",
-    "WORKER_STARTED",
-    "WORKER_STOPPED",
+    "UsageError",
+    "WorkerError",
     "WorkerSession",
+    "configure_logging",
+    "log_stats",
 ]

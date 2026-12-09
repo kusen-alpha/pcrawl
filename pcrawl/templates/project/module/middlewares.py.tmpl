@@ -1,0 +1,21 @@
+class ${Projectname}DownloaderMiddleware:
+    """Enable it with DOWNLOADER_MIDDLEWARES in settings.py."""
+
+    def process_request(self, request, spider, ctx=None):
+        return None
+
+    def process_response(self, request, response, spider, ctx=None):
+        return response
+
+    def process_exception(self, request, exception, spider, ctx=None):
+        return None
+
+
+class ${Projectname}SpiderMiddleware:
+    """Enable it with SPIDER_MIDDLEWARES in settings.py."""
+
+    def process_task(self, task, spider, ctx=None):
+        return task
+
+    def process_item(self, item, spider, ctx=None):
+        return item

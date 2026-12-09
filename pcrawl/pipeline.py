@@ -13,6 +13,10 @@ logger = logging.getLogger("pcrawl.pipeline")
 class PipelineManager:
     def __init__(self, settings: Settings) -> None:
         self.pipelines = build_components(settings.item_pipelines, settings)
+        if settings.feed_output and settings.feed_temp_dir:
+            from .feed import FeedPipeline
+
+            self.pipelines.append(FeedPipeline(settings))
 
     async def open(self, spider: Any) -> None:
         for pipeline in self.pipelines:

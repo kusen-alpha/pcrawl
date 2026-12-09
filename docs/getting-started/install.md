@@ -22,7 +22,7 @@ pip install -e .[dev]
 
 | extra | 内容 |
 | --- | --- |
-| `resources` | `purser>=0.2`，启用资源租约 |
+| `resources` | `purser>=0.3`，启用资源租约 |
 | `dev` | `pytest`、`pytest-asyncio`、`fakeredis` |
 | `docs` | `mkdocs-material`，构建本文档站 |
 

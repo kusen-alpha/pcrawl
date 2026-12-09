@@ -79,7 +79,10 @@ class SimpleSpider(AsyncSpider):
 ```
 
 ```bash
-pcrawl run spiders:SimpleSpider --json
+pcrawl startproject myproject
+cd myproject
+pcrawl genspider simple example.com
+pcrawl crawl simple --json
 ```
 
 ## 文档地图

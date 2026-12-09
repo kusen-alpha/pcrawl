@@ -14,7 +14,7 @@
 ## 最短路径
 
 1. [安装](install.md)：Python ≥ 3.10；需要资源调度时安装 purser。
-2. [第一个 Spider](quickstart.md)：继承 `AsyncSpider`，运行 `pcrawl run`。
+2. [第一个 Spider](quickstart.md)：`pcrawl startproject` 建项目，`pcrawl genspider` 生成 Spider，`pcrawl crawl` 运行。
 3. 理解两个边界：**执行模式由 Spider 类决定**，**Task 与 Request 分属两条队列**。
 4. 需要资源时进入[资源会话](../guides/resources.md)，需要横向扩展时进入[执行模式](../guides/execution-modes.md)。
 

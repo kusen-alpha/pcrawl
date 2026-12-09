@@ -192,6 +192,7 @@ class Response:
             "method": "GET",
             "route": self.request.route,
             "priority": self.request.priority,
+            "resources": dict(self.request.resources),
         }
         changes.update(kwargs)
         return Request(**changes)

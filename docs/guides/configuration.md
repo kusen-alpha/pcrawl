@@ -1,34 +1,33 @@
 # 配置分层
 
-pcrawl 的配置采用 Scrapy 风格的分层合并：默认值 → 项目设置 → Spider 设置 → 调用方覆盖。执行模式不在配置里，它只由 Spider 类决定。
+pcrawl 的配置采用 Scrapy 风格的分层合并：默认值 → 项目设置 → `custom_settings` → 调用方覆盖。执行模式不在配置里，它只由 Spider 类决定。
 
 ## 合并顺序
 
 ```mermaid
 flowchart LR
     D[Settings 默认值] --> M[项目设置模块]
-    M --> S[Spider.settings<br/>仅显式值]
-    S --> C[Spider.custom_settings]
+    M --> C[Spider.custom_settings]
     C --> E[engine settings / CLI]
 ```
 
 优先级从低到高：
 
-1. `Settings` 字段默认值；
-2. 设置模块：`settings_module` 参数，否则环境变量 `PCRAWL_SETTINGS_MODULE`，否则 `pcrawl.cfg` 的 `[settings] default`；
-3. `Spider.settings` 中**显式设置过**的值；
-4. `Spider.custom_settings`；
-5. `CrawlerEngine(..., settings={...})`，CLI 参数也走这一层。
+1. `default_settings.py` 中的默认值（`Settings` 字段默认值也来自这里）；
+2. 设置模块：`settings_module` 参数，否则环境变量 `PCRAWL_SETTINGS_MODULE`，否则从当前目录向上查找的 `pcrawl.cfg` 的 `[settings] default`；
+3. `Spider.custom_settings`；
+4. `CrawlerEngine(..., settings={...})`，CLI 参数也走这一层。
 
-!!! tip "Spider.settings 只覆盖显式值"
-    写成 `settings = Settings(concurrency=4)` 时，只有 `concurrency` 进入覆盖层。
-    未显式赋值的字段不会把默认值“压”回上一层，因此设置模块里的 `workers` 等仍然生效。
+`pcrawl.cfg` 向上查找：从当前目录开始，逐级向上直到文件系统根；显式传入其他 `config_file` 路径时不向上查找。`Settings.load(..., search_parents=False)` 可关闭该行为。CLI 找到项目根后会把它加入 `sys.path`，因此在项目子目录中也能导入项目模块。
+
+!!! tip "custom_settings 使用 Settings 对象时只覆盖显式值"
+    写成 `custom_settings = Settings(workers=4)` 时，只有 `workers` 进入覆盖层。
+    未显式赋值的字段不会把默认值“压”回上一层，因此设置模块里的 `download_timeout` 等仍然生效。
 
 设置模块只读取大写名称：
 
 ```python
 # myproject/settings.py
-CONCURRENCY = 16
 WORKERS = 4
 REQUEST_MAX_RETRIES = 3
 ITEM_PIPELINES = {"myproject.pipelines.JsonlPipeline": 100}
@@ -53,8 +52,7 @@ default = myproject.settings
 
 | Scrapy 名称 | pcrawl 字段 |
 | --- | --- |
-| `CONCURRENT_REQUESTS` | `concurrency` |
-| `WORKERS` | `workers` |
+| `CONCURRENT_REQUESTS` / `CONCURRENCY` | `workers` |
 | `MAX_RETRIES` / `RETRY_TIMES` | `request_max_retries` |
 | `RETRY_DELAY` | `request_retry_delay` |
 | `RETRY_HTTP_CODES` | `request_retry_http_codes` |
@@ -64,10 +62,13 @@ default = myproject.settings
 | `USER_AGENT` | `user_agent` |
 | `DOWNLOADER_MIDDLEWARES` | `downloader_middlewares` |
 | `SPIDER_MIDDLEWARES` | `spider_middlewares` |
+| `SPIDER_MODULES` | `spider_modules` |
 | `ITEM_PIPELINES` | `item_pipelines` |
 | `PURSER_MODE` | `purser_mode` |
 | `QUEUE_ORDER` / `REDIS_URL` / `REDIS_KEY` | 同名语义 |
 | `LOG_LEVEL` | `log_level` |
+| `LOG_ENABLED` / `LOG_FILE` / `LOG_FORMAT` | `log_enabled` / `log_file` / `log_format` |
+| `NEWSPIDER_MODULE` | `newspider_module` |
 
 未知的大写名称不会报错，会原样保存在 `Settings` 中，扩展可以用 `settings.get("MY_KEY")` 读取。
 
@@ -82,7 +83,7 @@ settings = Settings()
 settings.set("CONCURRENT_REQUESTS", 8)
 settings.update({"download_timeout": 15, "myplugin_batch": 100})
 
-assert settings.getint("concurrency") == 8
+assert settings.getint("workers") == 8
 assert settings.getfloat("download_timeout") == 15.0
 assert settings.getbool("keep_alive") is False
 assert settings.getlist("request_retry_http_codes") == [429, 500, 502, 503, 504]
@@ -96,6 +97,7 @@ assert settings.get("myplugin_batch") == 100
 | `set` / `update` / `setdefault` / `setdict` | 修改并记录为显式值 |
 | `setmodule` / `from_module` | 从模块导入大写名称 |
 | `load` | 按“默认值 → 模块 → overrides”加载 |
+| `merge` | 叠加 `Settings` 或 mapping（`--spider` 用它合并 `custom_settings`） |
 | `replace` / `copy` | 复制后修改，避免共享可变配置 |
 | `to_dict` / `explicit_values` | 全量快照 / 仅显式覆盖 |
 | `validate` | 引擎启动前校验枚举与数值边界 |
@@ -105,8 +107,7 @@ assert settings.get("myplugin_batch") == 100
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `name` | `pcrawl` | worker id 前缀 |
-| `workers` | `1` | `thread` 线程数 / `process` 进程数 |
-| `concurrency` | `1` | `async` 模式的 runtime 数 |
+| `workers` | `1` | 各模式的 runtime 数：async 协程、thread 线程、process 进程 |
 | `idle_timeout` | `2.0` | 已开会话中持续无可领取条目时，等待多久退出会话 |
 | `keep_alive` | `False` | worker 在队列空时是否继续等待新任务 |
 | `queue_backend` | `memory` | `memory` / `redis` |
@@ -129,6 +130,7 @@ assert settings.get("myplugin_batch") == 100
 | `shutdown_timeout` | `30.0` | process 模式优雅退出等待时间 |
 | `downloader_middlewares` | `()` | 下载器中间件声明 |
 | `spider_middlewares` | `()` | Spider 中间件声明 |
+| `spider_modules` | `()` | 扫描 spider 类的模块；只认项目 Settings，不读 `Spider.custom_settings` |
 | `item_pipelines` | `()` | Item Pipeline 声明 |
 | `purser_mode` | `auto` | `auto` / `off` / `embedded` / `local` |
 | `purser_storage` | `memory` | purser 存储层 |
@@ -139,27 +141,42 @@ assert settings.get("myplugin_batch") == 100
 | `resource_wait_timeout` | `30.0` | 等待会话资源的超时；`<=0` 表示一直等 |
 | `lease_ttl` | `60.0` | 租约 TTL；会话按 `max(0.1, ttl/3)` 续租 |
 | `mp_start_method` | `spawn` | multiprocessing 启动方式 |
-| `log_level` | `INFO` | 日志级别 |
-| `stats_interval` | `0.0` | 当前版本未实现周期输出，保留字段 |
+| `newspider_module` | `None` | `pcrawl genspider` 的目标包 |
+| `log_enabled` | `True` | 关闭时使用 `NullHandler` |
+| `log_file` | `None` | 日志文件；为空时写 stderr |
+| `log_file_append` | `True` | `False` 时每次运行截断 |
+| `log_format` | `%(asctime)s [%(name)s] %(levelname)s: %(message)s` | 可引用 `%(spider)s` |
+| `log_dateformat` | `%Y-%m-%d %H:%M:%S` | 时间格式 |
+| `log_encoding` | `utf-8` | 文件编码 |
+| `log_level` | `INFO` | handler 级别 |
+| `log_levels` | `{}` | 覆盖第三方 logger 级别 |
+| `log_short_names` | `False` | 顶层包名缩写 |
+| `log_stdout` | `False` | stdout 重定向到日志 |
+| `log_install_root_handler` | `True` | 是否安装 root handler |
+| `log_formatter` | `pcrawl.logformatter:LogFormatter` | crawled/dropped 日志格式 |
+| `stats_interval` | `0.0` | `>0` 时按秒周期输出统计 |
 
 ## 并发参数的含义
+
+`workers` 在所有模式中都表示“并发 runtime 数”，每个 runtime 是一个独立的采集循环：
 
 | 模式 | 实际使用的字段 |
 | --- | --- |
 | `inline` | 无；固定 1 个 runtime |
-| `async` | `concurrency` |
+| `async` | `workers`（单事件循环内的协程数） |
 | `thread` | `workers`（每个线程 1 个 runtime） |
 | `process` | `workers`（每个进程 1 个 runtime） |
 
-`concurrency` 在 `thread` / `process` 中当前不参与调度；需要更高并发时增加 `workers`。
+`workers` 不是 HTTP 连接池大小。`CONCURRENT_REQUESTS`、`CONCURRENCY` 作为兼容别名同样映射到 `workers`。
 
 ## 校验
 
 `CrawlerEngine` 启动前调用 `settings.validate()`，以下情况直接报 `ConfigError`：
 
 - `queue_backend`、`queue_order`、`purser_mode` 不在允许值内；
-- `workers` / `concurrency` / 重试次数 / 去重 TTL 为负；
+- `workers` / 重试次数 / 去重 TTL 为负；
 - `request_retry_max_delay < request_retry_delay`；
+- `log_level` 不是合法级别，或 `stats_interval < 0`；
 - 在设置里写了 `MODE` / `PCRAWL_MODE`；
 - `thread` / `process` 显式使用 `purser_mode="embedded"`。
 
@@ -174,9 +191,9 @@ assert settings.get("myplugin_batch") == 100
 ## CLI 覆盖
 
 ```bash
-pcrawl run myproject.spiders.MySpider \
+pcrawl crawl my-spider \
   --settings-module myproject.settings \
-  -s CONCURRENT_REQUESTS=16 \
+  -s WORKERS=16 \
   -s DOWNLOAD_TIMEOUT=10 \
   -s myplugin_batch=100
 ```

@@ -8,7 +8,7 @@ class SimpleSpider(AsyncSpider):
 
     name = "simple-http"
     start_urls = ("https://example.com/",)
-    settings = Settings(concurrency=2, download_timeout=10)
+    custom_settings = Settings(workers=2, download_timeout=10)
 
     def parse(self, response: Response):
         yield Item(

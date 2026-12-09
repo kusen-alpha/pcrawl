@@ -70,7 +70,7 @@ def test_process_mode_runs_without_resources():
 ## 资源测试
 
 - 简单资源用 purser 内置类型或 dict seed；
-- 自定义类型必须同时定义 `Resource` 子类和 `ResourceAdapter`，并让 `kind` 一致；
+- 自定义类型必须同时定义 `Resource` 子类（其 dataclass 字段声明 `kind`）和指向它的 `ResourceAdapter`；
 - 跨进程测试断言 `type(lease.resource).__name__`，而不是对象身份；
 - 释放类测试要显式 `release_all()`，避免心跳任务悬挂。
 
@@ -82,7 +82,6 @@ class DeviceResource(Resource):
 
 
 class DeviceAdapter(ResourceAdapter):
-    kind = "device"
     resource_class = DeviceResource
 ```
 
@@ -123,7 +122,9 @@ mkdocs build --strict
 
 - [ ] 无资源 + `auto` 仍为 `off`；
 - [ ] `async` 模式并发与回调正常；
-- [ ] `thread` 模式共享 Spider、状态放 `session.user`；
+- [ ] `thread` 模式每个 worker 独立 Spider，`start_requests` / `parse` 的 `self` 不是父实例；
+- [ ] `thread` 模式下跨线程入队的请求回调绑定到执行 worker；
+- [ ] `thread` 的类/路径组件按 worker 实例化，显式实例共享符合文档；
 - [ ] `process` 模式能导入 Spider、统计能汇总；
 - [ ] 声明资源但无池会报 `ConfigError`；
 - [ ] `embedded` + `thread/process` 会报 `ConfigError`；

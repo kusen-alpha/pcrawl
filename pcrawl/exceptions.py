@@ -11,8 +11,16 @@ class ConfigError(PcrawlError):
     """Invalid settings or a mode combination the runtime cannot support."""
 
 
+class UsageError(PcrawlError):
+    """Command line invocation problem reported without a traceback."""
+
+
 class QueueError(PcrawlError):
     """Task queue operation failed."""
+
+
+class WorkerError(PcrawlError):
+    """A worker process or thread stopped with an unexpected failure."""
 
 
 class ResourceError(PcrawlError):

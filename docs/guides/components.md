@@ -9,8 +9,9 @@ pcrawl 提供三类可插拔组件，全部通过 `Settings` 声明，每个 wor
 | Item Pipeline | `item_pipelines` | `Item` | 正序 |
 
 !!! note "每个 worker 一份实例"
-    `inline` / `async` / `thread` 的 worker 在同一进程内，但各自持有独立的组件实例；
-    `process` 的每个子进程也会重新实例化。组件内部状态不要假设全局唯一。
+    以类路径字符串或类声明时，每个 `WorkerRuntime` 启动时实例化一次；`thread` / `process`
+    的每个 worker 独立，`inline` / `async` 的多个 runtime 也各自一份。直接传组件实例时
+    会原样复用：`thread` 模式下该实例被所有 worker 共享，需要隔离请改用类/路径声明。
 
 ## 声明方式
 
@@ -23,7 +24,7 @@ from pcrawl import AsyncSpider, Settings
 class Spider(AsyncSpider):
     name = "components"
 
-    settings = Settings(
+    custom_settings = Settings(
         downloader_middlewares={
             "myproject.middlewares.ProxyMiddleware": 100,
             "myproject.middlewares.RetryLogMiddleware": 200,
@@ -57,6 +58,18 @@ settings = Settings(
 - 类是工厂：有 `from_settings(settings)` 就调用它，否则调用无参构造；
 - 实例原样使用。
 
+### 类型标注
+
+`pcrawl` 导出三个 `runtime_checkable` Protocol，可用于标注或 `isinstance` 检查：
+
+| Protocol | 必需成员 |
+| --- | --- |
+| `DownloaderMiddleware` | `process_request`、`process_response` |
+| `SpiderMiddleware` | `process_task`、`process_item` |
+| `ItemPipeline` | `process_item` |
+
+Protocol 只约束最小签名；`open` / `close` / `process_exception` / `make` 等钩子仍是可选的，运行时按存在性调用。实现类需要真正定义表中成员才能通过 `isinstance` 检查，空类不算。
+
 ## 下载器中间件
 
 ```python
@@ -71,9 +84,9 @@ class HeaderMiddleware:
         """worker 启动时调用，可省略。"""
 
     async def process_request(self, request: Request, spider, ctx):
-        resource = request.meta.get("pcrawl_resources", {}).get("account")
-        if resource:
-            request.headers["X-Account-Id"] = resource["resource_id"]
+        snapshot = request.meta.get("pcrawl_resources", {}).get("account")
+        if snapshot:
+            request.headers["X-Account-Id"] = snapshot["resource_id"]
         return None
 
     async def process_response(self, request, response: Response, spider, ctx):
@@ -99,6 +112,8 @@ class HeaderMiddleware:
 `process_response` / `process_exception` 返回 `Response`、`Request` 或 `None`（保持当前值）。异常链里返回 `Request` 会重新入队，返回 `Response` 表示已恢复。
 
 钩子签名支持带或不带 `ctx`，同步/异步均可。
+
+`request.meta["pcrawl_resources"]` 里是 JSON 安全快照（`resource_id` / `payload` / `tags`），可随请求复制和入队；需要操作 live 资源实体或调整 outcome 时，用 `ctx.get_lease(name)` 取 `LeaseHandle`。
 
 !!! warning "默认下载器不识别代理字段"
     `HttpDownloader` 只读取 `Request.url/method/headers/body` 和 `meta["timeout"]`，

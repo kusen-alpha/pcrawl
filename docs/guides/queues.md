@@ -62,7 +62,7 @@ def parse(self, response, ctx):
 | 字段 | 说明 |
 | --- | --- |
 | `url` / `method` / `headers` / `body` | 请求内容 |
-| `callback` / `errback` | 字符串、模块级函数或绑定方法 |
+| `callback` / `errback` | 字符串、模块级函数或绑定方法；thread/process 会重绑定绑定方法 |
 | `meta` / `cb_kwargs` | 透传数据与回调参数 |
 | `priority` | 越大越先出队（priority 模式） |
 | `dont_filter` | 跳过去重 |
@@ -77,7 +77,8 @@ def parse(self, response, ctx):
 - `request.dont_filter=True` 或 `put(..., skip_dedup=True)` 跳过；
 - `request_dedup_ttl=0`（默认）在进程/队列生命周期内永久去重；
 - 设置正数后到期自动失效；
-- memory 后端去重表在进程内存，Redis 后端跨 worker 共享。
+- memory 后端去重表在进程内存，Redis 后端跨 worker 共享；
+- Redis 的判重与写入由 Lua 脚本原子完成，多 worker 并发入队不会重复。
 
 被去重过滤的请求不会重新入队，也不会触发回调；stats 记为 `request_filtered`。
 
@@ -104,21 +105,35 @@ def parse(self, response, ctx):
 | `claim_poll_interval` | `0.2` | 空队列轮询间隔 |
 
 - Redis 任务/请求 claim 后写入 `processing` 和 deadline；超过 `visibility_timeout` 未 ack 会自动回到待处理队列。
-- `nack(delay>0)` 在 Redis 中进入 delayed zset，到点后提升；memory 后端则是 worker 内 `sleep(delay)` 后再放回。
+- `nack(delay>0)` 的延迟重试不阻塞领取：memory / 共享内存队列使用延迟堆（按到期时间弹出），Redis 进入 delayed zset 到点提升；`*_retry_delay` 再长也不会让 worker 空睡。
+- 过期条目回收的扫描频率随 `visibility_timeout` 自适应（约为其一半，封顶 0.1 秒），所以很短的超时也能及时重投。
 - HTTP `Retry-After` 优先于固定延迟，并受 `request_retry_max_delay` 限制。
 - 有 `errback` 的请求失败时交给 errback，不自动重试；errback 自己 yield 的 Request 会正常入队。
 
 ## 路由与亲和
 
-`Spider.session_routes(session)` 返回该会话可处理的路由集合，`None` 或不返回表示不限。worker 只 claim 匹配的路由，适合让持有特定账号/浏览器的会话处理对应任务：
+`route` 是字符串标签。`Spider.session_routes(session, ctx=None)` 返回该会话可领取的 route 集合，worker 的 Task/Request claim 都按它过滤，适合让持有特定账号、浏览器或代理的会话只处理对应工作：
 
 ```python
-def session_routes(self, session):
-    account = session.user["account"]
-    return {f"account:{account['id']}"}
+def session_routes(self, session, ctx=None):
+    return {f"account:{session.user['account']['id']}"}
 ```
 
-任务与请求的 `route` 都可以留空，空路由同样是一个合法分桶。
+| 返回值 | 领取范围 |
+| --- | --- |
+| `None` 或不返回 | 不限路由 |
+| `set()` | 也是不限（空集合是假值，不是“什么都不领”） |
+| `{"a", "b"}` | 只领 `route` 恰好等于 `a` 或 `b` 的 Task 与 Request，区分大小写 |
+
+要点：
+
+- 每个会话在 `open_session` 之后、claim 之前调用一次；会话重建时会重新计算，因此可以跟随新租到的账号。
+- Task/Request 的 `route` 默认都是 `""`，受限会话不会领取空 route 的条目。
+- `start_requests` 里新建的 `Request` 不继承 `task.route`，要显式写 `route=task.route`；`Response.follow()` 会自动继承当前请求的 route。
+- 所有会话都受限时，没有任何会话覆盖的 route 会一直留在队列里空转（`keep_alive=False` 也只是反复重建会话），需要兜底会话返回 `None` 或保证覆盖所有 route。
+- Redis 后端按 route 分桶（空 route 也是一个桶），memory 后端匹配语义一致。
+
+完整语义（调用时机、异常影响、示例）见 [Spider.session_routes](../reference/spider.md#session_routessession-ctxnone)。
 
 ## 自定义队列
 
@@ -139,5 +154,5 @@ engine = CrawlerEngine(
 ## 持久化边界
 
 - Redis 队列保存的是 JSON：`Task.payload`、`Request.meta`、`cb_kwargs` 必须可序列化。
-- `Request.callback/errback` 只能是字符串、模块级函数或绑定到 spider 的方法。
+- `Request.callback/errback` 只能是字符串、模块级函数或绑定到 spider 的方法。`thread` 模式在 claim 后把绑定方法转成方法名，交给执行 worker 的 Spider；`process` 模式在入队序列化时完成同样的事。
 - 资源句柄、浏览器对象、数据库连接不要放进 `Task.payload` 或 `Request.meta`；会话状态放 `session.user`，进程内可用。

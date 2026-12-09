@@ -61,7 +61,7 @@ def test_settings_support_scrapy_accessors_and_extra_keys() -> None:
     assert settings["CONCURRENT_REQUESTS"] == 1
 
     settings["CONCURRENT_REQUESTS"] = 12
-    assert settings.concurrency == 12
+    assert settings.workers == 12
     assert "concurrent_requests" in settings
     assert settings.get("MISSING", "fallback") == "fallback"
 
@@ -75,7 +75,7 @@ def test_settings_loads_project_module_and_config_file(tmp_path, monkeypatch) ->
 
     settings = Settings.load(config_file=config)
 
-    assert settings.concurrency == 5
+    assert settings.workers == 5
     assert settings.download_timeout == 9
     assert settings.getdict("CUSTOM_EXTENSION_KEY") == {"enabled": True}
 
@@ -85,7 +85,7 @@ def test_engine_layers_project_spider_and_explicit_settings() -> None:
 
     engine = CrawlerEngine(SettingsSpider, settings_module=project)
 
-    assert engine.settings.concurrency == 7
+    assert engine.settings.workers == 7
     assert engine.settings.user_agent == "settings-spider/1.0"
     assert engine.settings.download_timeout == 9
     assert engine.spider.settings is engine.settings
@@ -95,17 +95,14 @@ def test_engine_layers_project_spider_and_explicit_settings() -> None:
         {"CONCURRENT_REQUESTS": 11},
         settings_module=project,
     )
-    assert overridden.settings.concurrency == 11
+    assert overridden.settings.workers == 11
 
 
-def test_legacy_settings_object_only_overrides_values_it_sets() -> None:
+def test_spider_settings_attribute_is_rejected() -> None:
     project = _project_module()
 
-    engine = CrawlerEngine(LegacySettingsSpider, settings_module=project)
-
-    assert engine.mode == "inline"
-    assert engine.settings.workers == 3
-    assert engine.settings.concurrency == 5  # still comes from project settings
+    with pytest.raises(ConfigError, match="custom_settings"):
+        CrawlerEngine(LegacySettingsSpider, settings_module=project)
 
 
 def test_spider_execution_mode_is_defined_by_class() -> None:
@@ -197,8 +194,8 @@ def test_cli_set_overrides() -> None:
     parser = build_parser()
     args = parser.parse_args(
         [
-            "run",
-            "examples.simple_http:SimpleSpider",
+            "crawl",
+            "simple-http",
             "-s",
             "CONCURRENT_REQUESTS=4",
             "-s",
@@ -213,3 +210,63 @@ def test_cli_set_overrides() -> None:
     assert changes["CONCURRENT_REQUESTS"] == 4
     assert changes["KEEP_ALIVE"] is True
     assert changes["CUSTOM_EXTENSION_KEY"] == {"enabled": True}
+
+
+def test_default_settings_cover_every_settings_field() -> None:
+    from pcrawl import default_settings as defaults
+    from pcrawl.settings import _field_names, _normalize_key
+
+    constants = {
+        _normalize_key(name)
+        for name in dir(defaults)
+        if name.isupper() and not name.startswith("_")
+    }
+
+    assert set(_field_names()) == constants
+
+
+def test_log_aliases_and_defaults() -> None:
+    settings = Settings(
+        LOG_LEVEL="debug",
+        LOG_FILE="run.log",
+        LOG_SHORT_NAMES=True,
+        NEWSPIDER_MODULE="project.spiders",
+    )
+
+    assert settings.log_level == "debug"
+    assert settings.log_file == "run.log"
+    assert settings.log_short_names is True
+    assert settings.newspider_module == "project.spiders"
+    assert settings.get("LOG_ENABLED") is True
+    assert settings.get("LOG_FORMATTER") == "pcrawl.logformatter:LogFormatter"
+
+
+def test_invalid_log_settings_are_rejected() -> None:
+    with pytest.raises(ConfigError, match="unknown log level"):
+        Settings(LOG_LEVEL="verbose").validate()
+    with pytest.raises(ConfigError, match="stats_interval"):
+        Settings(stats_interval=-1).validate()
+
+
+def test_replace_copies_mutable_log_levels() -> None:
+    settings = Settings(LOG_LEVELS={"httpx": "DEBUG"})
+
+    copy = settings.replace()
+    copy.log_levels["redis"] = "ERROR"
+
+    assert settings.log_levels == {"httpx": "DEBUG"}
+    assert copy.log_levels == {"httpx": "DEBUG", "redis": "ERROR"}
+
+
+def test_merge_overlays_mapping_and_settings_objects() -> None:
+    settings = Settings(workers=2)
+
+    settings.merge({"WORKERS": 5, "custom": 1})
+    assert settings.workers == 5
+    assert settings.get("custom") == 1
+
+    settings.merge(Settings(workers=8), label="test")
+    assert settings.workers == 8
+
+    with pytest.raises(ConfigError, match="must be a Settings object"):
+        settings.merge(3, label="bad")

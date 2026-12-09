@@ -1,8 +1,23 @@
 # 第一个 Spider
 
-## 1. 写一个 Spider
+## 1. 建项目
 
-```python title="spiders.py"
+```bash
+pcrawl startproject myproject
+cd myproject
+```
+
+生成的 `myproject/` 包里有 `settings.py`、`items.py`、`pipelines.py`、`middlewares.py` 和 `spiders/`，`pcrawl.cfg` 指向 `myproject.settings`。
+
+## 2. 写一个 Spider
+
+```bash
+pcrawl genspider simple example.com
+```
+
+也可以在 `myproject/spiders/simple.py` 里手写：
+
+```python title="myproject/spiders/simple.py"
 from pcrawl import AsyncSpider, Item, Response
 
 
@@ -20,12 +35,13 @@ class SimpleSpider(AsyncSpider):
 
 `start_urls` 会走完整默认链路：基类 `start_tasks` 把每个 URL 变成 `Task(payload={"url": url})`，基类 `start_requests` 再把任务变成 `Request`。
 
-## 2. 运行
+## 3. 运行
 
-CLI：
+CLI 在项目任意子目录都能运行，向上查找 `pcrawl.cfg`：
 
 ```bash
-pcrawl run spiders:SimpleSpider --concurrency 4 --json
+pcrawl list
+pcrawl crawl simple --workers 4 --json
 ```
 
 Python：
@@ -34,7 +50,7 @@ Python：
 from pcrawl import CrawlerEngine
 from spiders import SimpleSpider
 
-stats = CrawlerEngine(SimpleSpider, {"concurrency": 4}).run()
+stats = CrawlerEngine(SimpleSpider, {"workers": 4}).run()
 print(stats["item_scraped"])
 ```
 
@@ -52,7 +68,7 @@ print(stats["item_scraped"])
 }
 ```
 
-## 3. 不需要 HTTP 的采集
+## 4. 不需要 HTTP 的采集
 
 `start_requests(task, ctx)` 可以直接产出 `Item`，也可以继续产出后续 `Task`：
 
@@ -74,7 +90,7 @@ class LocalSpider(AsyncSpider):
 
 这条路径不创建下载器请求，但 Task 队列、重新入队、Pipeline 和统计仍然生效。
 
-## 4. 换一种执行模式
+## 5. 换一种执行模式
 
 执行模式由 Spider 类决定，不能通过 Settings 或 CLI 覆盖：
 

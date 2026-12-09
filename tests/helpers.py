@@ -102,10 +102,9 @@ class SessionSpider(Spider):
     name = "session"
     count = 5
 
-    async def start_resources(self, resources):
-        resources.create_pool("account", "account", config={"max_slots": 1})
-        await resources.import_resources(
-            "account",
+    async def start_resources(self, purser_runtime):
+        account = purser_runtime.create_pool("account", "account", config={"max_slots": 1})
+        await account.upsert(
             [
                 {"id": "a1", "username": "u1"},
                 {"id": "a2", "username": "u2"},
@@ -141,12 +140,11 @@ class AutoSessionSpider(AsyncSpider):
     count = 4
     seen_modes: list[str] = []
 
-    async def start_resources(self, resources, ctx=None):
+    async def start_resources(self, purser_runtime, ctx=None):
         if ctx is not None:
             type(self).seen_modes.append(ctx.mode)
-        resources.create_pool("account", "account", config={"max_slots": 1})
-        await resources.import_resources(
-            "account",
+        account = purser_runtime.create_pool("account", "account", config={"max_slots": 1})
+        await account.upsert(
             [
                 {"id": "auto-a1", "username": "auto-u1"},
                 {"id": "auto-a2", "username": "auto-u2"},

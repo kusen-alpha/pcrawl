@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import configparser
 import importlib
 import json
+import logging
 import os
 from collections.abc import Iterator, Mapping
 from copy import copy as shallow_copy
@@ -11,24 +11,31 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal
 
+from . import default_settings as _defaults
 from .exceptions import ConfigError
+from .project import (
+    CONFIG_FILE,
+    ENV_SETTINGS_MODULE,
+    find_config_file,
+    settings_module_from_config,
+)
 
 QueueKind = Literal["memory", "redis"]
 QueueOrder = Literal["fifo", "priority"]
 PurserMode = Literal["auto", "off", "embedded", "local"]
 
-ENV_SETTINGS_MODULE = "PCRAWL_SETTINGS_MODULE"
-DEFAULT_CONFIG_FILE = "pcrawl.cfg"
+DEFAULT_CONFIG_FILE = CONFIG_FILE
 
 # Scrapy-style names are accepted in settings modules and ``-s`` overrides.
 # Unknown uppercase names are still stored and readable through ``get()``.
 _ALIASES = {
     "NAME": "name",
     "WORKERS": "workers",
-    "CONCURRENCY": "concurrency",
-    "CONCURRENT_REQUESTS": "concurrency",
+    "CONCURRENCY": "workers",
+    "CONCURRENT_REQUESTS": "workers",
     "IDLE_TIMEOUT": "idle_timeout",
     "KEEP_ALIVE": "keep_alive",
+    "QUEUE_BACKEND": "queue_backend",
     "QUEUE_ORDER": "queue_order",
     "REDIS_URL": "redis_url",
     "REDIS_KEY": "redis_key",
@@ -39,16 +46,37 @@ _ALIASES = {
     "RETRY_DELAY": "request_retry_delay",
     "TASK_MAX_RETRIES": "task_max_retries",
     "TASK_RETRY_DELAY": "task_retry_delay",
+    "TASK_SEED_HIGH_WATERMARK": "task_seed_high_watermark",
+    "REQUEST_MAX_RETRIES": "request_max_retries",
+    "REQUEST_RETRY_DELAY": "request_retry_delay",
+    "REQUEST_RETRY_HTTP_CODES": "request_retry_http_codes",
+    "REQUEST_RETRY_PRIORITY_ADJUST": "request_retry_priority_adjust",
+    "REQUEST_RETRY_MAX_DELAY": "request_retry_max_delay",
+    "REQUEST_DEDUP_TTL": "request_dedup_ttl",
     "RETRY_HTTP_CODES": "request_retry_http_codes",
     "RETRY_PRIORITY_ADJUST": "request_retry_priority_adjust",
     "RETRY_MAX_DELAY": "request_retry_max_delay",
-    "REQUEST_DEDUP_TTL": "request_dedup_ttl",
     "DOWNLOAD_TIMEOUT": "download_timeout",
+    "DOWNLOAD_DELAY": "download_delay",
+    "RANDOMIZE_DOWNLOAD_DELAY": "randomize_download_delay",
+    "CONCURRENT_REQUESTS_PER_DOMAIN": "concurrent_requests_per_domain",
+    "AUTOTHROTTLE_ENABLED": "autothrottle_enabled",
+    "AUTOTHROTTLE_START_DELAY": "autothrottle_start_delay",
+    "AUTOTHROTTLE_MAX_DELAY": "autothrottle_max_delay",
+    "CALLBACK_EXCEPTIONS_FATAL": "callback_exceptions_fatal",
+    "WORKER_RESTART_LIMIT": "worker_restart_limit",
+    "FEED_OUTPUT": "feed_output",
+    "FEED_URI": "feed_output",
+    "FEED_FORMAT": "feed_format",
+    "FEED_APPEND": "feed_append",
+    "FEED_ENCODING": "feed_encoding",
+    "FEED_TEMP_DIR": "feed_temp_dir",
     "USER_AGENT": "user_agent",
     "TRUST_ENV": "trust_env",
     "SHUTDOWN_TIMEOUT": "shutdown_timeout",
     "DOWNLOADER_MIDDLEWARES": "downloader_middlewares",
     "SPIDER_MIDDLEWARES": "spider_middlewares",
+    "SPIDER_MODULES": "spider_modules",
     "ITEM_PIPELINES": "item_pipelines",
     "PURSER_MODE": "purser_mode",
     "PURSER_STORAGE": "purser_storage",
@@ -59,7 +87,20 @@ _ALIASES = {
     "RESOURCE_WAIT_TIMEOUT": "resource_wait_timeout",
     "LEASE_TTL": "lease_ttl",
     "MP_START_METHOD": "mp_start_method",
+    "PROCESS_STATS_INTERVAL": "process_stats_interval",
+    "NEWSPIDER_MODULE": "newspider_module",
+    "LOG_ENABLED": "log_enabled",
+    "LOG_FILE": "log_file",
+    "LOG_FILE_APPEND": "log_file_append",
+    "LOG_FORMAT": "log_format",
+    "LOG_DATEFORMAT": "log_dateformat",
+    "LOG_ENCODING": "log_encoding",
     "LOG_LEVEL": "log_level",
+    "LOG_LEVELS": "log_levels",
+    "LOG_SHORT_NAMES": "log_short_names",
+    "LOG_STDOUT": "log_stdout",
+    "LOG_INSTALL_ROOT_HANDLER": "log_install_root_handler",
+    "LOG_FORMATTER": "log_formatter",
     "STATS_INTERVAL": "stats_interval",
 }
 
@@ -77,13 +118,41 @@ def _field_names() -> tuple[str, ...]:
     )
 
 
-def _settings_module_from_config(path: str | os.PathLike[str] = DEFAULT_CONFIG_FILE) -> str | None:
+def _settings_module_from_config(
+    path: str | os.PathLike[str] = DEFAULT_CONFIG_FILE,
+) -> str | None:
     config_path = Path(path)
     if not config_path.is_file():
         return None
-    parser = configparser.ConfigParser()
-    parser.read(config_path, encoding="utf-8")
-    return parser.get("settings", "default", fallback=None)
+    return settings_module_from_config(config_path)
+
+
+def _locate_config_file(
+    config_file: str | os.PathLike[str] | None,
+    search_parents: bool,
+) -> Path | None:
+    if config_file is None:
+        return None
+    path = Path(config_file)
+    if search_parents and path == Path(DEFAULT_CONFIG_FILE):
+        return find_config_file(filename=DEFAULT_CONFIG_FILE)
+    return path if path.is_file() else None
+
+
+def coerce_log_level(value: Any) -> int:
+    """Translate a level name, numeric string or int into a logging level."""
+
+    if isinstance(value, bool):
+        raise ConfigError(f"unknown log level: {value!r}")
+    if isinstance(value, int):
+        return value
+    text = str(value).strip().upper()
+    if text.isdigit():
+        return int(text)
+    level = logging.getLevelName(text)
+    if not isinstance(level, int):
+        raise ConfigError(f"unknown log level: {value!r}")
+    return level
 
 
 def _module_values(module: str | ModuleType) -> dict[str, Any]:
@@ -107,48 +176,79 @@ class Settings:
     so explicit-value tracking keeps layering predictable.
     """
 
-    name: str = "pcrawl"
-    workers: int = 1
-    concurrency: int = 1
-    idle_timeout: float = 2.0
-    keep_alive: bool = False
+    name: str = _defaults.NAME
+    workers: int = _defaults.WORKERS
+    idle_timeout: float = _defaults.IDLE_TIMEOUT
+    keep_alive: bool = _defaults.KEEP_ALIVE
 
-    queue_backend: QueueKind = "memory"
-    queue_order: QueueOrder = "fifo"
-    redis_url: str = "redis://localhost:6379/0"
-    redis_key: str = "pcrawl"
-    visibility_timeout: float = 300.0
-    claim_poll_interval: float = 0.2
+    queue_backend: QueueKind = _defaults.QUEUE_BACKEND
+    queue_order: QueueOrder = _defaults.QUEUE_ORDER
+    redis_url: str = _defaults.REDIS_URL
+    redis_key: str = _defaults.REDIS_KEY
+    visibility_timeout: float = _defaults.VISIBILITY_TIMEOUT
+    claim_poll_interval: float = _defaults.CLAIM_POLL_INTERVAL
 
-    task_max_retries: int = 3
-    task_retry_delay: float = 1.0
-    request_max_retries: int = 2
-    request_retry_delay: float = 1.0
-    request_retry_http_codes: tuple[int, ...] = (429, 500, 502, 503, 504)
-    request_retry_priority_adjust: int = -1
-    request_retry_max_delay: float = 60.0
-    request_dedup_ttl: float = 0.0
-    download_timeout: float = 30.0
-    user_agent: str = "pcrawl/0.1"
-    trust_env: bool = False
-    shutdown_timeout: float = 30.0
+    task_max_retries: int = _defaults.TASK_MAX_RETRIES
+    task_retry_delay: float = _defaults.TASK_RETRY_DELAY
+    task_seed_high_watermark: int = _defaults.TASK_SEED_HIGH_WATERMARK
+    request_max_retries: int = _defaults.REQUEST_MAX_RETRIES
+    request_retry_delay: float = _defaults.REQUEST_RETRY_DELAY
+    request_retry_http_codes: tuple[int, ...] = _defaults.REQUEST_RETRY_HTTP_CODES
+    request_retry_priority_adjust: int = _defaults.REQUEST_RETRY_PRIORITY_ADJUST
+    request_retry_max_delay: float = _defaults.REQUEST_RETRY_MAX_DELAY
+    request_dedup_ttl: float = _defaults.REQUEST_DEDUP_TTL
+    download_timeout: float = _defaults.DOWNLOAD_TIMEOUT
+    download_delay: float = _defaults.DOWNLOAD_DELAY
+    randomize_download_delay: bool = _defaults.RANDOMIZE_DOWNLOAD_DELAY
+    concurrent_requests_per_domain: int = _defaults.CONCURRENT_REQUESTS_PER_DOMAIN
+    autothrottle_enabled: bool = _defaults.AUTOTHROTTLE_ENABLED
+    autothrottle_start_delay: float = _defaults.AUTOTHROTTLE_START_DELAY
+    autothrottle_max_delay: float = _defaults.AUTOTHROTTLE_MAX_DELAY
+    callback_exceptions_fatal: bool = _defaults.CALLBACK_EXCEPTIONS_FATAL
+    user_agent: str = _defaults.USER_AGENT
+    trust_env: bool = _defaults.TRUST_ENV
+    shutdown_timeout: float = _defaults.SHUTDOWN_TIMEOUT
+    worker_restart_limit: int = _defaults.WORKER_RESTART_LIMIT
 
-    downloader_middlewares: Any = ()
-    spider_middlewares: Any = ()
-    item_pipelines: Any = ()
+    feed_output: str | None = _defaults.FEED_OUTPUT
+    feed_format: str | None = _defaults.FEED_FORMAT
+    feed_append: bool = _defaults.FEED_APPEND
+    feed_encoding: str = _defaults.FEED_ENCODING
+    feed_temp_dir: str | None = _defaults.FEED_TEMP_DIR
 
-    purser_mode: PurserMode = "auto"
-    purser_storage: str = "memory"
-    purser_coordination: str = "memory"
-    purser_sqlite_path: str | None = None
-    purser_redis_url: str | None = None
-    purser_start_method: str = "spawn"
-    resource_wait_timeout: float = 30.0
-    lease_ttl: float = 60.0
+    downloader_middlewares: Any = _defaults.DOWNLOADER_MIDDLEWARES
+    spider_middlewares: Any = _defaults.SPIDER_MIDDLEWARES
+    item_pipelines: Any = _defaults.ITEM_PIPELINES
+    spider_modules: Any = _defaults.SPIDER_MODULES
+    newspider_module: str | None = _defaults.NEWSPIDER_MODULE
 
-    mp_start_method: str = "spawn"
-    log_level: str = "INFO"
-    stats_interval: float = 0.0
+    purser_mode: PurserMode = _defaults.PURSER_MODE
+    purser_storage: str = _defaults.PURSER_STORAGE
+    purser_coordination: str = _defaults.PURSER_COORDINATION
+    purser_sqlite_path: str | None = _defaults.PURSER_SQLITE_PATH
+    purser_redis_url: str | None = _defaults.PURSER_REDIS_URL
+    purser_start_method: str = _defaults.PURSER_START_METHOD
+    resource_wait_timeout: float = _defaults.RESOURCE_WAIT_TIMEOUT
+    lease_ttl: float = _defaults.LEASE_TTL
+
+    mp_start_method: str = _defaults.MP_START_METHOD
+    process_stats_interval: float = _defaults.PROCESS_STATS_INTERVAL
+
+    log_enabled: bool = _defaults.LOG_ENABLED
+    log_file: str | None = _defaults.LOG_FILE
+    log_file_append: bool = _defaults.LOG_FILE_APPEND
+    log_format: str = _defaults.LOG_FORMAT
+    log_dateformat: str = _defaults.LOG_DATEFORMAT
+    log_encoding: str = _defaults.LOG_ENCODING
+    log_level: str = _defaults.LOG_LEVEL
+    log_levels: dict[str, str | int] = field(
+        default_factory=lambda: dict(_defaults.LOG_LEVELS)
+    )
+    log_short_names: bool = _defaults.LOG_SHORT_NAMES
+    log_stdout: bool = _defaults.LOG_STDOUT
+    log_install_root_handler: bool = _defaults.LOG_INSTALL_ROOT_HANDLER
+    log_formatter: str = _defaults.LOG_FORMATTER
+    stats_interval: float = _defaults.STATS_INTERVAL
 
     _extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _explicit: set[str] = field(default_factory=set, repr=False, compare=False)
@@ -172,7 +272,9 @@ class Settings:
             return getattr(self, key)
         if name in self._extra:
             return self._extra[name]
-        return self._extra.get(key, default)
+        if key in self._extra:
+            return self._extra[key]
+        return self._extra.get(key.upper(), default)
 
     def getint(self, name: str, default: int | None = None) -> int | None:
         value = self.get(name, default)
@@ -219,9 +321,8 @@ class Settings:
         if key in _field_names():
             setattr(self, key, value)
         else:
-            # Keep unknown keys exactly as supplied; known Scrapy-style
-            # aliases were normalized above.
-            self._extra[str(name)] = value
+            # Unknown keys are case-insensitive and stored uppercased.
+            self._extra[str(key).upper()] = value
         self._explicit.add(key)
         return self
 
@@ -246,6 +347,22 @@ class Settings:
 
     def setmodule(self, module: str | ModuleType) -> "Settings":
         return self.update(_module_values(module))
+
+    def merge(
+        self,
+        source: Mapping[str, Any] | "Settings" | None,
+        *,
+        label: str = "settings",
+    ) -> "Settings":
+        """Overlay a mapping or another ``Settings`` object on top of this one."""
+
+        if source is None:
+            return self
+        if isinstance(source, Settings):
+            return self.update(source.explicit_values())
+        if isinstance(source, Mapping):
+            return self.update(source)
+        raise ConfigError(f"{label} must be a Settings object or a mapping")
 
     def explicit_values(self) -> dict[str, Any]:
         result = {
@@ -275,6 +392,7 @@ class Settings:
         new = shallow_copy(self)
         object.__setattr__(new, "_extra", dict(self._extra))
         object.__setattr__(new, "_explicit", set(self._explicit))
+        object.__setattr__(new, "log_levels", dict(self.log_levels))
         new.update(changes)
         return new
 
@@ -290,7 +408,11 @@ class Settings:
     def __contains__(self, name: object) -> bool:
         if not isinstance(name, str):
             return False
-        return _normalize_key(name) in _field_names() or name in self._extra
+        return (
+            _normalize_key(name) in _field_names()
+            or name in self._extra
+            or name.upper() in self._extra
+        )
 
     def __iter__(self) -> Iterator[str]:
         return iter(self.keys())
@@ -311,10 +433,10 @@ class Settings:
             raise ConfigError(f"unknown purser_mode: {self.purser_mode!r}")
         if self.workers < 1:
             raise ConfigError("workers must be >= 1")
-        if self.concurrency < 1:
-            raise ConfigError("concurrency must be >= 1")
         if self.task_max_retries < 0:
             raise ConfigError("task_max_retries must be >= 0")
+        if self.task_seed_high_watermark < 0:
+            raise ConfigError("task_seed_high_watermark must be >= 0")
         if self.request_max_retries < 0:
             raise ConfigError("request_max_retries must be >= 0")
         if self.request_retry_delay < 0:
@@ -325,6 +447,25 @@ class Settings:
             )
         if self.request_dedup_ttl < 0:
             raise ConfigError("request_dedup_ttl must be >= 0")
+        if self.download_delay < 0:
+            raise ConfigError("download_delay must be >= 0")
+        if self.concurrent_requests_per_domain < 0:
+            raise ConfigError("concurrent_requests_per_domain must be >= 0")
+        if self.autothrottle_start_delay < 0:
+            raise ConfigError("autothrottle_start_delay must be >= 0")
+        if self.autothrottle_max_delay < self.autothrottle_start_delay:
+            raise ConfigError(
+                "autothrottle_max_delay must be >= autothrottle_start_delay"
+            )
+        if self.worker_restart_limit < 0:
+            raise ConfigError("worker_restart_limit must be >= 0")
+        if self.process_stats_interval <= 0:
+            raise ConfigError("process_stats_interval must be > 0")
+        if not str(self.feed_encoding).strip():
+            raise ConfigError("feed_encoding must not be empty")
+        coerce_log_level(self.log_level)
+        if float(self.stats_interval) < 0:
+            raise ConfigError("stats_interval must be >= 0")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Settings":
@@ -349,13 +490,16 @@ class Settings:
         overrides: Mapping[str, Any] | "Settings" | None = None,
         base: "Settings | None" = None,
         use_env: bool = True,
-        config_file: str | os.PathLike[str] = DEFAULT_CONFIG_FILE,
+        config_file: str | os.PathLike[str] | None = DEFAULT_CONFIG_FILE,
+        search_parents: bool = True,
     ) -> "Settings":
         """Load defaults, project settings, then explicit overrides.
 
         Project settings come from ``settings_module``, else
         ``PCRAWL_SETTINGS_MODULE``, else the ``[settings] default`` value in
-        ``pcrawl.cfg``. Only uppercase names are read from a module.
+        ``pcrawl.cfg``. The default config file is searched from the current
+        directory upwards; pass an explicit path or ``config_file=None`` to
+        control that. Only uppercase names are read from a module.
         """
 
         settings = base.copy() if isinstance(base, Settings) else cls()
@@ -363,7 +507,9 @@ class Settings:
         if module is None and use_env:
             module = os.environ.get(ENV_SETTINGS_MODULE) or None
         if module is None:
-            module = _settings_module_from_config(config_file) or None
+            config_path = _locate_config_file(config_file, search_parents)
+            if config_path is not None:
+                module = _settings_module_from_config(config_path) or None
         if module is not None:
             settings.update(_module_values(module))
         if overrides is not None:

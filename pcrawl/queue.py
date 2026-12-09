@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
+import itertools
 import json
 import logging
 import threading
@@ -139,12 +141,15 @@ class MemoryTaskQueue(TaskQueue):
     It is deliberately simple: claimed tasks are removed, so a crashed worker
     loses its in-flight task. Use Redis when crash recovery matters. It is
     safe to share between threads because all mutations happen under a
-    ``threading.Lock`` and each worker runs its own event loop.
+    ``threading.Condition`` and each worker runs its own event loop; waiting
+    claims are woken by ``put()``/``nack()`` instead of polling.
     """
 
     def __init__(self, poll_interval: float = 0.05, order: str = "fifo") -> None:
         self._tasks: list[Task] = []
-        self._lock = threading.Lock()
+        self._delayed: list[tuple[float, int, Task]] = []
+        self._delayed_seq = itertools.count()
+        self._lock = threading.Condition()
         self._poll_interval = poll_interval
         self._order = _validate_order(order)
 
@@ -157,42 +162,72 @@ class MemoryTaskQueue(TaskQueue):
     async def put(self, task: Task) -> None:
         with self._lock:
             self._tasks.append(task)
+            self._lock.notify_all()
+
+    def _promote_locked(self, now: float) -> None:
+        while self._delayed and self._delayed[0][0] <= now:
+            _, _, task = heapq.heappop(self._delayed)
+            self._tasks.append(task)
+
+    def _pop_locked(self, routes: set[str] | None) -> Task | None:
+        if self._order == "fifo":
+            for index, task in enumerate(self._tasks):
+                if _matches_task(task, routes):
+                    return self._tasks.pop(index)
+            return None
+        best_index = None
+        best_key = None
+        for index, task in enumerate(self._tasks):
+            if not _matches_task(task, routes):
+                continue
+            key = (task.priority, -index)
+            if best_key is None or key > best_key:
+                best_index = index
+                best_key = key
+        if best_index is None:
+            return None
+        return self._tasks.pop(best_index)
+
+    def _claim_sync(self, routes: set[str] | None, deadline: float) -> Task | None:
+        with self._lock:
+            while True:
+                now = time.monotonic()
+                self._promote_locked(now)
+                task = self._pop_locked(routes)
+                if task is not None:
+                    return task
+                remaining = deadline - now
+                if remaining <= 0:
+                    return None
+                self._lock.wait(remaining)
 
     async def claim(self, routes: set[str] | None = None, timeout: float = 0.0) -> Task | None:
         deadline = time.monotonic() + max(0.0, timeout)
-        while True:
+        if timeout <= 0:
+            now = time.monotonic()
             with self._lock:
-                if self._order == "fifo":
-                    for index, task in enumerate(self._tasks):
-                        if _matches_task(task, routes):
-                            return self._tasks.pop(index)
-                else:
-                    best_index = None
-                    best_key = None
-                    for index, task in enumerate(self._tasks):
-                        if not _matches_task(task, routes):
-                            continue
-                        key = (task.priority, -index)
-                        if best_key is None or key > best_key:
-                            best_index = index
-                            best_key = key
-                    if best_index is not None:
-                        return self._tasks.pop(best_index)
-            if time.monotonic() >= deadline:
-                return None
-            await asyncio.sleep(self._poll_interval)
+                self._promote_locked(now)
+                return self._pop_locked(routes)
+        return await asyncio.to_thread(self._claim_sync, routes, deadline)
 
     async def ack(self, task: Task) -> None:
         return None
 
     async def nack(self, task: Task, delay: float = 0.0) -> None:
-        if delay > 0:
-            await asyncio.sleep(delay)
-        await self.put(task)
+        with self._lock:
+            if delay > 0:
+                heapq.heappush(
+                    self._delayed,
+                    (time.monotonic() + delay, next(self._delayed_seq), task),
+                )
+            else:
+                self._tasks.append(task)
+            self._lock.notify_all()
 
     async def size(self) -> int:
         with self._lock:
-            return len(self._tasks)
+            self._promote_locked(time.monotonic())
+            return len(self._tasks) + len(self._delayed)
 
 
 class SharedMemoryTaskQueue(TaskQueue):
@@ -209,8 +244,10 @@ class SharedMemoryTaskQueue(TaskQueue):
         lock: Any,
         poll_interval: float = 0.05,
         order: str = "fifo",
+        delayed: Any = None,
     ) -> None:
         self._tasks = tasks
+        self._delayed = delayed if delayed is not None else []
         self._lock = lock
         self._poll_interval = poll_interval
         self._order = _validate_order(order)
@@ -221,6 +258,12 @@ class SharedMemoryTaskQueue(TaskQueue):
     async def close(self) -> None:
         return None
 
+    def _promote_locked(self, now: float) -> None:
+        due = [entry for entry in list(self._delayed) if entry["due"] <= now]
+        for entry in due:
+            self._delayed.remove(entry)
+            self._tasks.append(entry["data"])
+
     async def put(self, task: Task) -> None:
         with self._lock:
             self._tasks.append(task.to_dict())
@@ -229,6 +272,7 @@ class SharedMemoryTaskQueue(TaskQueue):
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             with self._lock:
+                self._promote_locked(time.monotonic())
                 if self._order == "fifo":
                     for index, raw in enumerate(self._tasks):
                         task = Task.from_dict(raw)
@@ -251,19 +295,24 @@ class SharedMemoryTaskQueue(TaskQueue):
                         return Task.from_dict(raw)
             if time.monotonic() >= deadline:
                 return None
-            await asyncio.sleep(self._poll_interval)
+            await asyncio.sleep(min(self._poll_interval, max(0.001, deadline - time.monotonic())))
 
     async def ack(self, task: Task) -> None:
         return None
 
     async def nack(self, task: Task, delay: float = 0.0) -> None:
-        if delay > 0:
-            await asyncio.sleep(delay)
-        await self.put(task)
+        with self._lock:
+            if delay > 0:
+                self._delayed.append(
+                    {"due": time.monotonic() + delay, "data": task.to_dict()}
+                )
+            else:
+                self._tasks.append(task.to_dict())
 
     async def size(self) -> int:
         with self._lock:
-            return len(self._tasks)
+            self._promote_locked(time.monotonic())
+            return len(self._tasks) + len(self._delayed)
 
 
 class MemoryRequestQueue(RequestQueue):
@@ -276,8 +325,10 @@ class MemoryRequestQueue(RequestQueue):
         dedup_ttl: float = 0.0,
     ) -> None:
         self._requests: list[Request] = []
+        self._delayed: list[tuple[float, int, Request]] = []
+        self._delayed_seq = itertools.count()
         self._dedup: dict[str, float] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._poll_interval = poll_interval
         self._order = _validate_order(order)
         self._dedup_ttl = max(0.0, dedup_ttl)
@@ -288,9 +339,19 @@ class MemoryRequestQueue(RequestQueue):
     async def close(self) -> None:
         return None
 
+    def _prune_dedup_locked(self, now: float) -> None:
+        if len(self._dedup) < 4096:
+            return
+        expired = [
+            key for key, expires in self._dedup.items() if expires and expires <= now
+        ]
+        for key in expired:
+            del self._dedup[key]
+
     async def put(self, request: Request, *, skip_dedup: bool = False) -> bool:
         with self._lock:
             if not skip_dedup and not request.dont_filter:
+                self._prune_dedup_locked(time.time())
                 if not _dedup_accept(
                     self._dedup,
                     request_fingerprint(request),
@@ -298,7 +359,47 @@ class MemoryRequestQueue(RequestQueue):
                 ):
                     return False
             self._requests.append(request)
+            self._lock.notify_all()
             return True
+
+    def _promote_locked(self, now: float) -> None:
+        while self._delayed and self._delayed[0][0] <= now:
+            _, _, request = heapq.heappop(self._delayed)
+            self._requests.append(request)
+
+    def _pop_locked(self, routes: set[str] | None) -> Request | None:
+        if self._order == "fifo":
+            for index, request in enumerate(self._requests):
+                if _matches_request(request, routes):
+                    return self._requests.pop(index)
+            return None
+        best_index = None
+        best_key = None
+        for index, request in enumerate(self._requests):
+            if not _matches_request(request, routes):
+                continue
+            key = (request.priority, -index)
+            if best_key is None or key > best_key:
+                best_index = index
+                best_key = key
+        if best_index is None:
+            return None
+        return self._requests.pop(best_index)
+
+    def _claim_sync(
+        self, routes: set[str] | None, deadline: float
+    ) -> Request | None:
+        with self._lock:
+            while True:
+                now = time.monotonic()
+                self._promote_locked(now)
+                request = self._pop_locked(routes)
+                if request is not None:
+                    return request
+                remaining = deadline - now
+                if remaining <= 0:
+                    return None
+                self._lock.wait(remaining)
 
     async def claim(
         self,
@@ -306,39 +407,31 @@ class MemoryRequestQueue(RequestQueue):
         timeout: float = 0.0,
     ) -> Request | None:
         deadline = time.monotonic() + max(0.0, timeout)
-        while True:
+        if timeout <= 0:
+            now = time.monotonic()
             with self._lock:
-                if self._order == "fifo":
-                    for index, request in enumerate(self._requests):
-                        if _matches_request(request, routes):
-                            return self._requests.pop(index)
-                else:
-                    best_index = None
-                    best_key = None
-                    for index, request in enumerate(self._requests):
-                        if not _matches_request(request, routes):
-                            continue
-                        key = (request.priority, -index)
-                        if best_key is None or key > best_key:
-                            best_index = index
-                            best_key = key
-                    if best_index is not None:
-                        return self._requests.pop(best_index)
-            if time.monotonic() >= deadline:
-                return None
-            await asyncio.sleep(self._poll_interval)
+                self._promote_locked(now)
+                return self._pop_locked(routes)
+        return await asyncio.to_thread(self._claim_sync, routes, deadline)
 
     async def ack(self, request: Request) -> None:
         return None
 
     async def nack(self, request: Request, delay: float = 0.0) -> None:
-        if delay > 0:
-            await asyncio.sleep(delay)
-        await self.put(request, skip_dedup=True)
+        with self._lock:
+            if delay > 0:
+                heapq.heappush(
+                    self._delayed,
+                    (time.monotonic() + delay, next(self._delayed_seq), request),
+                )
+            else:
+                self._requests.append(request)
+            self._lock.notify_all()
 
     async def size(self) -> int:
         with self._lock:
-            return len(self._requests)
+            self._promote_locked(time.monotonic())
+            return len(self._requests) + len(self._delayed)
 
 
 class SharedMemoryRequestQueue(RequestQueue):
@@ -352,8 +445,10 @@ class SharedMemoryRequestQueue(RequestQueue):
         poll_interval: float = 0.05,
         order: str = "fifo",
         dedup_ttl: float = 0.0,
+        delayed: Any = None,
     ) -> None:
         self._requests = requests
+        self._delayed = delayed if delayed is not None else []
         self._lock = lock
         self._dedup = dedup
         self._poll_interval = poll_interval
@@ -366,10 +461,20 @@ class SharedMemoryRequestQueue(RequestQueue):
     async def close(self) -> None:
         return None
 
+    def _prune_dedup_locked(self, now: float) -> None:
+        if len(self._dedup) < 4096:
+            return
+        expired = [
+            key for key, expires in self._dedup.items() if expires and expires <= now
+        ]
+        for key in expired:
+            self._dedup.pop(key, None)
+
     async def put(self, request: Request, *, skip_dedup: bool = False) -> bool:
         raw = request.to_dict()
         with self._lock:
             if not skip_dedup and not request.dont_filter:
+                self._prune_dedup_locked(time.time())
                 if not _dedup_accept(
                     self._dedup,
                     request_fingerprint(request),
@@ -379,6 +484,12 @@ class SharedMemoryRequestQueue(RequestQueue):
             self._requests.append(raw)
             return True
 
+    def _promote_locked(self, now: float) -> None:
+        due = [entry for entry in list(self._delayed) if entry["due"] <= now]
+        for entry in due:
+            self._delayed.remove(entry)
+            self._requests.append(entry["data"])
+
     async def claim(
         self,
         routes: set[str] | None = None,
@@ -387,6 +498,7 @@ class SharedMemoryRequestQueue(RequestQueue):
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             with self._lock:
+                self._promote_locked(time.monotonic())
                 if self._order == "fifo":
                     for index, raw in enumerate(self._requests):
                         request = Request.from_dict(raw)
@@ -409,19 +521,24 @@ class SharedMemoryRequestQueue(RequestQueue):
                         return Request.from_dict(raw)
             if time.monotonic() >= deadline:
                 return None
-            await asyncio.sleep(self._poll_interval)
+            await asyncio.sleep(min(self._poll_interval, max(0.001, deadline - time.monotonic())))
 
     async def ack(self, request: Request) -> None:
         return None
 
     async def nack(self, request: Request, delay: float = 0.0) -> None:
-        if delay > 0:
-            await asyncio.sleep(delay)
-        await self.put(request, skip_dedup=True)
+        with self._lock:
+            if delay > 0:
+                self._delayed.append(
+                    {"due": time.monotonic() + delay, "data": request.to_dict()}
+                )
+            else:
+                self._requests.append(request.to_dict())
 
     async def size(self) -> int:
         with self._lock:
-            return len(self._requests)
+            self._promote_locked(time.monotonic())
+            return len(self._requests) + len(self._delayed)
 
 
 class RedisTaskQueue(TaskQueue):
@@ -444,6 +561,10 @@ class RedisTaskQueue(TaskQueue):
         self.prefix = settings.redis_key.rstrip(":") or "pcrawl"
         self._order = _validate_order(settings.queue_order)
         self._client: Any = None
+        self._last_housekeeping = 0.0
+        self._housekeeping_interval = min(
+            0.1, max(0.001, settings.visibility_timeout / 2)
+        )
 
     async def open(self) -> None:
         if self._client is not None:
@@ -515,8 +636,11 @@ class RedisTaskQueue(TaskQueue):
         await self.open()
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
-            await self._promote_delayed()
-            await self._requeue_expired()
+            now = time.monotonic()
+            if now - self._last_housekeeping >= self._housekeeping_interval:
+                self._last_housekeeping = now
+                await self._promote_delayed()
+                await self._requeue_expired()
 
             if routes is None or not routes:
                 route_names = list(await self._client.smembers(self._key("routes"))) or [""]
@@ -541,7 +665,12 @@ class RedisTaskQueue(TaskQueue):
 
             if time.monotonic() >= deadline:
                 return None
-            await asyncio.sleep(self.settings.claim_poll_interval)
+            await asyncio.sleep(
+                min(
+                    self.settings.claim_poll_interval,
+                    max(0.001, deadline - time.monotonic()),
+                )
+            )
 
     async def ack(self, task: Task) -> None:
         await self.open()
@@ -598,12 +727,30 @@ class RedisRequestQueue(RequestQueue):
     * ``<prefix>:requests:seq``            insertion counter
     """
 
+    _DEDUP_LUA = """
+local existing = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if existing then
+  local expires = tonumber(existing)
+  if expires == 0 or expires > tonumber(ARGV[2]) then
+    return 0
+  end
+end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '(0', ARGV[2])
+redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
+return 1
+"""
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.prefix = settings.redis_key.rstrip(":") or "pcrawl"
         self._order = _validate_order(settings.queue_order)
         self._dedup_ttl = max(0.0, settings.request_dedup_ttl)
         self._client: Any = None
+        self._dedup_script: Any = None
+        self._last_housekeeping = 0.0
+        self._housekeeping_interval = min(
+            0.1, max(0.001, settings.visibility_timeout / 2)
+        )
 
     async def open(self) -> None:
         if self._client is not None:
@@ -613,11 +760,13 @@ class RedisRequestQueue(RequestQueue):
         except ImportError as exc:  # pragma: no cover - dependency is declared
             raise QueueError("redis is required for queue_backend='redis'") from exc
         self._client = Redis.from_url(self.settings.redis_url, decode_responses=True)
+        self._dedup_script = self._client.register_script(self._DEDUP_LUA)
 
     async def close(self) -> None:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+            self._dedup_script = None
 
     def _key(self, suffix: str) -> str:
         return f"{self.prefix}:requests:{suffix}"
@@ -628,19 +777,13 @@ class RedisRequestQueue(RequestQueue):
 
     async def _dedup_accept(self, request: Request) -> bool:
         fingerprint = request_fingerprint(request)
-        key = self._key("dedup")
         now = time.time()
-        score = await self._client.zscore(key, fingerprint)
-        if score is not None:
-            score = float(score)
-            if score == 0 or score > now:
-                return False
-            await self._client.zrem(key, fingerprint)
-        await self._client.zadd(
-            key,
-            {fingerprint: 0 if self._dedup_ttl <= 0 else now + self._dedup_ttl},
+        expires = 0 if self._dedup_ttl <= 0 else now + self._dedup_ttl
+        accepted = await self._dedup_script(
+            keys=[self._key("dedup")],
+            args=[fingerprint, now, expires],
         )
-        return True
+        return bool(int(accepted))
 
     async def put(self, request: Request, *, skip_dedup: bool = False) -> bool:
         await self.open()
@@ -699,8 +842,11 @@ class RedisRequestQueue(RequestQueue):
         await self.open()
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
-            await self._promote_delayed()
-            await self._requeue_expired()
+            now = time.monotonic()
+            if now - self._last_housekeeping >= self._housekeeping_interval:
+                self._last_housekeeping = now
+                await self._promote_delayed()
+                await self._requeue_expired()
 
             if routes is None or not routes:
                 route_names = list(await self._client.smembers(self._key("routes"))) or [""]
@@ -725,7 +871,12 @@ class RedisRequestQueue(RequestQueue):
 
             if time.monotonic() >= deadline:
                 return None
-            await asyncio.sleep(self.settings.claim_poll_interval)
+            await asyncio.sleep(
+                min(
+                    self.settings.claim_poll_interval,
+                    max(0.001, deadline - time.monotonic()),
+                )
+            )
 
     async def ack(self, request: Request) -> None:
         await self.open()
@@ -792,8 +943,13 @@ def make_request_queue(
     )
 
 
-def make_shared_task_queue(tasks: Any, lock: Any, order: str = "fifo") -> SharedMemoryTaskQueue:
-    return SharedMemoryTaskQueue(tasks, lock, order=order)
+def make_shared_task_queue(
+    tasks: Any,
+    lock: Any,
+    order: str = "fifo",
+    delayed: Any = None,
+) -> SharedMemoryTaskQueue:
+    return SharedMemoryTaskQueue(tasks, lock, order=order, delayed=delayed)
 
 
 def make_shared_request_queue(
@@ -802,6 +958,7 @@ def make_shared_request_queue(
     dedup: Any,
     order: str = "fifo",
     dedup_ttl: float = 0.0,
+    delayed: Any = None,
 ) -> SharedMemoryRequestQueue:
     return SharedMemoryRequestQueue(
         requests,
@@ -809,6 +966,7 @@ def make_shared_request_queue(
         dedup,
         order=order,
         dedup_ttl=dedup_ttl,
+        delayed=delayed,
     )
 
 
@@ -816,6 +974,7 @@ def shared_task_queue_config(task_queue: SharedMemoryTaskQueue) -> dict[str, Any
     return {
         "kind": "shared",
         "tasks": task_queue._tasks,
+        "delayed": task_queue._delayed,
         "lock": task_queue._lock,
         "order": task_queue._order,
     }
@@ -825,6 +984,7 @@ def shared_request_queue_config(queue: SharedMemoryRequestQueue) -> dict[str, An
     return {
         "kind": "shared",
         "requests": queue._requests,
+        "delayed": queue._delayed,
         "lock": queue._lock,
         "dedup": queue._dedup,
         "order": queue._order,
@@ -886,6 +1046,7 @@ def task_queue_from_config(config: dict[str, Any]) -> TaskQueue:
             config["tasks"],
             config["lock"],
             order=config.get("order", "fifo"),
+            delayed=config.get("delayed"),
         )
     if kind == "redis":
         return RedisTaskQueue(_redis_settings(config))
@@ -901,6 +1062,7 @@ def request_queue_from_config(config: dict[str, Any]) -> RequestQueue:
             config["dedup"],
             order=config.get("order", "fifo"),
             dedup_ttl=config.get("dedup_ttl", 0.0),
+            delayed=config.get("delayed"),
         )
     if kind == "redis":
         return RedisRequestQueue(_redis_settings(config))

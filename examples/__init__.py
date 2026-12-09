@@ -2,6 +2,6 @@
 
 Run with:
 
-    pcrawl run examples.simple_http:SimpleSpider --concurrency 2
-    pcrawl run examples.session_resources:AccountSessionSpider
+    pcrawl crawl simple-http --settings-module examples.settings --workers 2
+    pcrawl crawl account-session --settings-module examples.settings
 """
