@@ -24,6 +24,9 @@ flowchart LR
     写成 `custom_settings = Settings(workers=4)` 时，只有 `workers` 进入覆盖层。
     未显式赋值的字段不会把默认值“压”回上一层，因此设置模块里的 `download_timeout` 等仍然生效。
 
+!!! warning "Spider 上不再有 settings 属性"
+    Scrapy 风格的 `Spider.settings` 属性已被移除；构造引擎或 `pcrawl settings --spider` 时定义它会抛 `ConfigError`，请改用 `custom_settings`。
+
 设置模块只读取大写名称：
 
 ```python
@@ -65,7 +68,9 @@ default = myproject.settings
 | `SPIDER_MODULES` | `spider_modules` |
 | `ITEM_PIPELINES` | `item_pipelines` |
 | `PURSER_MODE` | `purser_mode` |
-| `QUEUE_ORDER` / `REDIS_URL` / `REDIS_KEY` | 同名语义 |
+| `QUEUE_ORDER` / `INFLIGHT_TIMEOUT` | 同名语义 |
+| `ROBOTSTXT_OBEY` / `ROBOTSTXT_CACHE_TTL` | `robotstxt_obey` / `robotstxt_cache_ttl` |
+| `STATS_INTERVAL` / `STATS_EXPORTERS` | `stats_interval` / `stats_exporters` |
 | `LOG_LEVEL` | `log_level` |
 | `LOG_ENABLED` / `LOG_FILE` / `LOG_FORMAT` | `log_enabled` / `log_file` / `log_format` |
 | `NEWSPIDER_MODULE` | `newspider_module` |
@@ -110,12 +115,9 @@ assert settings.get("myplugin_batch") == 100
 | `workers` | `1` | 各模式的 runtime 数：async 协程、thread 线程、process 进程 |
 | `idle_timeout` | `2.0` | 已开会话中持续无可领取条目时，等待多久退出会话 |
 | `keep_alive` | `False` | worker 在队列空时是否继续等待新任务 |
-| `queue_backend` | `memory` | `memory` / `redis` |
 | `queue_order` | `fifo` | `fifo` / `priority` |
-| `redis_url` | `redis://localhost:6379/0` | Redis 地址 |
-| `redis_key` | `pcrawl` | Redis key 前缀 |
-| `visibility_timeout` | `300.0` | Redis 在途条目的可见性超时 |
 | `claim_poll_interval` | `0.2` | 空队列轮询间隔 |
+| `inflight_timeout` | `300.0` | process 模式已领取条目的在途截止时间；心跳续期，过期未 ack 则重新入队 |
 | `task_max_retries` | `3` | task 默认最大重试次数 |
 | `task_retry_delay` | `1.0` | task 重试延迟 |
 | `request_max_retries` | `2` | request 默认最大重试次数 |
@@ -123,23 +125,21 @@ assert settings.get("myplugin_batch") == 100
 | `request_retry_http_codes` | `(429, 500, 502, 503, 504)` | 触发重试的 HTTP 状态码 |
 | `request_retry_priority_adjust` | `-1` | 重试时优先级调整 |
 | `request_retry_max_delay` | `60.0` | `Retry-After` 延迟上限 |
-| `request_dedup_ttl` | `0.0` | 请求去重 TTL；`0` 表示队列生命周期内永久 |
+| `request_dedup_ttl` | `86400.0` | 请求指纹保留秒数；`0` 表示队列生命周期内永久 |
+| `request_dedup_capacity` | `1_000_000` | 指纹表条目上限；超限先清过期、再按插入顺序淘汰；`0` 不限制 |
 | `download_timeout` | `30.0` | 默认下载超时 |
-| `user_agent` | `pcrawl/0.1` | 默认 User-Agent |
+| `user_agent` | `pcrawl/0.3` | 默认 User-Agent，也用于 robots.txt 匹配 |
 | `trust_env` | `False` | 是否读取系统代理环境变量 |
 | `shutdown_timeout` | `30.0` | process 模式优雅退出等待时间 |
+| `worker_restart_limit` | `1` | process worker 异常退出后的重启次数；耗尽后抛 `WorkerError` |
+| `robotstxt_obey` | `False` | 是否遵循 robots.txt |
+| `robotstxt_cache_ttl` | `3600.0` | robots.txt 按 origin 缓存秒数 |
 | `downloader_middlewares` | `()` | 下载器中间件声明 |
 | `spider_middlewares` | `()` | Spider 中间件声明 |
 | `spider_modules` | `()` | 扫描 spider 类的模块；只认项目 Settings，不读 `Spider.custom_settings` |
 | `item_pipelines` | `()` | Item Pipeline 声明 |
-| `purser_mode` | `auto` | `auto` / `off` / `embedded` / `local` |
-| `purser_storage` | `memory` | purser 存储层 |
-| `purser_coordination` | `memory` | purser 协调层 |
-| `purser_sqlite_path` | `None` | SQLite 路径 |
-| `purser_redis_url` | `None` | purser Redis 地址 |
-| `purser_start_method` | `spawn` | LocalScheduler 启动方式 |
-| `resource_wait_timeout` | `30.0` | 等待会话资源的超时；`<=0` 表示一直等 |
-| `lease_ttl` | `60.0` | 租约 TTL；会话按 `max(0.1, ttl/3)` 续租 |
+| `purser_mode` | `auto` | `auto` / `off` / `embedded` / `local`，校验 `start_resources` 返回值 |
+| `resource_retries` | `3` | 单个 worker 连续打开会话失败（无资源 / 租约丢失）的重试上限 |
 | `mp_start_method` | `spawn` | multiprocessing 启动方式 |
 | `newspider_module` | `None` | `pcrawl genspider` 的目标包 |
 | `log_enabled` | `True` | 关闭时使用 `NullHandler` |
@@ -154,7 +154,28 @@ assert settings.get("myplugin_batch") == 100
 | `log_stdout` | `False` | stdout 重定向到日志 |
 | `log_install_root_handler` | `True` | 是否安装 root handler |
 | `log_formatter` | `pcrawl.logformatter:LogFormatter` | crawled/dropped 日志格式 |
-| `stats_interval` | `0.0` | `>0` 时按秒周期输出统计 |
+| `stats_interval` | `10.0` | `>0` 时按秒周期采样资源池、导出并输出统计；`0` 关闭 |
+| `stats_exporters` | `()` | `StatsExporter` 实现的导入路径或类，周期调用 `export(stats)`，退出时再导出一次 |
+| `process_stats_interval` | `2.0` | process worker 向父进程上报统计增量的间隔 |
+
+## 已移除（0.3.0）
+
+Redis 队列在 0.3.0 中被移除，进程模式固定使用 `multiprocessing.Manager` 共享内存队列。下列键仍能写入 `Settings`，但 `validate()` 在引擎启动前会抛 `ConfigError`：
+
+| 已移除的键 | 报错提示 / 迁移方式 |
+| --- | --- |
+| `QUEUE_BACKEND` | 队列后端由执行模式决定；删除该键 |
+| `REDIS_URL` | Redis 队列已在 0.3.0 移除；删除该键 |
+| `REDIS_KEY` | Redis 队列已在 0.3.0 移除；删除该键 |
+| `VISIBILITY_TIMEOUT` | 改用 `INFLIGHT_TIMEOUT` |
+
+```python
+# 迁移前
+custom_settings = Settings(queue_backend="redis", redis_url="redis://localhost:6379/0")
+
+# 迁移后：模式决定队列，进程模式的在途上限交给 inflight_timeout
+custom_settings = Settings(workers=4, inflight_timeout=600.0)
+```
 
 ## 并发参数的含义
 
@@ -173,11 +194,12 @@ assert settings.get("myplugin_batch") == 100
 
 `CrawlerEngine` 启动前调用 `settings.validate()`，以下情况直接报 `ConfigError`：
 
-- `queue_backend`、`queue_order`、`purser_mode` 不在允许值内；
-- `workers` / 重试次数 / 去重 TTL 为负；
+- `queue_order`、`purser_mode` 不在允许值内；
+- `workers` / 重试次数 / 去重 TTL 与容量为负，或 `inflight_timeout <= 0`；
 - `request_retry_max_delay < request_retry_delay`；
+- `robotstxt_cache_ttl < 0`、`process_stats_interval <= 0`；
 - `log_level` 不是合法级别，或 `stats_interval < 0`；
-- 在设置里写了 `MODE` / `PCRAWL_MODE`；
+- 在设置里写了 `MODE` / `PCRAWL_MODE`，或写了上文“已移除（0.3.0）”中的键；
 - `thread` / `process` 显式使用 `purser_mode="embedded"`。
 
 ## 环境变量

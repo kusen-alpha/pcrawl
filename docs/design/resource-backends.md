@@ -1,5 +1,7 @@
 # 资源后端
 
+> **状态：已被 [purser 原生集成](purser-native-integration.md) 取代。** 本文描述的后端抽象（`ResourceBackend`、`PurserRuntime`、`LeaseHandle`、`ManagedPool` 等）已在实现中整体移除，保留作为历史设计记录。
+
 pcrawl 不实现资源池，只实现三种后端适配，把统一的 `ResourceBackend` 接口映射到 purser 的不同运行形态。
 
 ## 接口
@@ -204,4 +206,6 @@ sequenceDiagram
 | `sqlite_path` | 文件路径 | SQLite 存储位置 |
 | `redis_url` | `redis://...` | Redis 协调地址 |
 
-`process` 模式若需要跨机器共享资源，使用 Redis 协调层；仅本机多进程时内存协调也够用，但父进程退出后状态不保留。
+这里的 Redis 只属于 purser 自己的协调子系统，与 pcrawl 的队列无关：pcrawl 的队列只使用本机内存或 `multiprocessing.Manager` 共享内存，不读写 Redis。`process` 模式若需要跨机器共享资源，使用 Redis 协调层；仅本机多进程时内存协调也够用，但父进程退出后状态不保留。
+
+后端参数由 Spider 在 `start_resources` 构造 purser 时直接传入；`purser_storage` / `purser_coordination` / `purser_redis_url` 等设置字段已从 `Settings` 移除（见 [purser 原生集成](purser-native-integration.md) 的删除清单）。

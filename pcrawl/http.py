@@ -3,11 +3,11 @@ from __future__ import annotations
 import base64
 import json as jsonlib
 import uuid
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urljoin as _urljoin
 
-from .resources import lease_request_payload
 from .utils import serialize_callable
 
 
@@ -31,14 +31,13 @@ class Request:
     priority: int = 0
     dont_filter: bool = False
     route: str = ""
-    resources: dict[str, Any] = field(default_factory=dict)
     retries: int = 0
     max_retries: int | None = None
     parent_task_id: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
-    def copy(self, **changes: Any) -> "Request":
-        data = {
+    def copy(self, **changes: Any) -> Request:
+        data: dict[str, Any] = {
             "url": self.url,
             "method": self.method,
             "headers": dict(self.headers),
@@ -50,7 +49,6 @@ class Request:
             "priority": self.priority,
             "dont_filter": self.dont_filter,
             "route": self.route,
-            "resources": dict(self.resources),
             "retries": self.retries,
             "max_retries": self.max_retries,
             "parent_task_id": self.parent_task_id,
@@ -79,17 +77,13 @@ class Request:
             "priority": self.priority,
             "dont_filter": self.dont_filter,
             "route": self.route,
-            "resources": {
-                name: lease_request_payload(value)
-                for name, value in self.resources.items()
-            },
             "retries": self.retries,
             "max_retries": self.max_retries,
             "parent_task_id": self.parent_task_id,
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Request":
+    def from_dict(cls, data: dict[str, Any]) -> Request:
         body = data.get("body")
         if data.get("body_encoding") == "base64" and isinstance(body, str):
             body = base64.b64decode(body)
@@ -105,9 +99,6 @@ class Request:
             priority=int(data.get("priority") or 0),
             dont_filter=bool(data.get("dont_filter")),
             route=str(data.get("route") or ""),
-            resources=dict(
-                data.get("resources", data.get("resource_specs")) or {}
-            ),
             retries=int(data.get("retries") or 0),
             max_retries=data.get("max_retries"),
             parent_task_id=data.get("parent_task_id") or data.get("task_id"),
@@ -124,6 +115,7 @@ class Response:
     request: Request
     meta: dict[str, Any] = field(default_factory=dict)
     encoding: str | None = None
+    cookies: tuple[str, ...] = ()
     _selector: Any = field(default=None, init=False, repr=False, compare=False)
     _base_url: str | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -184,7 +176,7 @@ class Response:
         if hasattr(url, "get"):
             url = url.get()
         callback = callback or self.request.callback
-        changes = {
+        changes: dict[str, Any] = {
             "url": self.urljoin(str(url)),
             "callback": callback,
             "meta": dict(self.request.meta),
@@ -192,7 +184,6 @@ class Response:
             "method": "GET",
             "route": self.request.route,
             "priority": self.request.priority,
-            "resources": dict(self.request.resources),
         }
         changes.update(kwargs)
         return Request(**changes)
@@ -202,7 +193,7 @@ class Response:
         urls: Any,
         callback: str | Callable[..., Any] | None = None,
         **kwargs: Any,
-    ):
+    ) -> Iterator[Request]:
         for url in urls:
             yield self.follow(url, callback=callback, **kwargs)
 

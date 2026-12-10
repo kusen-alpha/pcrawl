@@ -4,7 +4,8 @@
 
 - Python **3.10+**（源码使用 `X | None` 等新语法）。
 - 普通 HTTP 采集只依赖 `httpx`、`parsel`。
-- 资源调度依赖同工作区的 `purser`；Redis 队列依赖 `redis`。
+- 资源调度依赖同工作区的 `purser`。
+- 队列与协调只使用本机内存或 `multiprocessing.Manager` 共享内存，不依赖任何外部服务。
 
 ## 从源码安装
 
@@ -16,14 +17,14 @@ pip install -e ../purser
 pip install -e .[dev]
 ```
 
-只做普通 HTTP 采集时，purser 可以不安装；`purser_mode="auto"` 在没有资源池时不会导入它。
+只做普通 HTTP 采集时，purser 可以不安装；不实现 `start_resources` 时 pcrawl 不会导入它。
 
 ## extras
 
 | extra | 内容 |
 | --- | --- |
-| `resources` | `purser>=0.3`，启用资源租约 |
-| `dev` | `pytest`、`pytest-asyncio`、`fakeredis` |
+| `resources` | `pypurser>=0.8`，启用资源租约 |
+| `dev` | `pytest`、`pytest-asyncio`、`ruff` |
 | `docs` | `mkdocs-material`，构建本文档站 |
 
 ```bash
@@ -37,7 +38,7 @@ pcrawl --version
 python -c "import pcrawl; print(pcrawl.__version__)"
 ```
 
-预期输出包含 `pcrawl 0.1.0` 与 `0.1.0`。
+预期输出包含 `pcrawl 0.3.0` 与 `0.3.0`。
 
 ## 构建文档
 

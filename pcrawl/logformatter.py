@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, cast
 
 from .utils import load_object
 
@@ -38,6 +38,7 @@ class LogFormatter:
         response: Any,
         spider: Any,
     ) -> dict[str, Any] | None:
+        reason: str | BaseException
         if exception is not None:
             reason = exception
         elif response is not None:
@@ -54,4 +55,4 @@ class LogFormatter:
 def build_logformatter(settings: Any) -> LogFormatter:
     path = settings.get("LOG_FORMATTER") or "pcrawl.logformatter:LogFormatter"
     factory = load_object(path) if isinstance(path, str) else path
-    return factory()
+    return cast(LogFormatter, factory())

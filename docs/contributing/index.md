@@ -10,25 +10,25 @@ pip install -e ../purser
 pip install -e .[dev]
 ```
 
-要求 Python 3.10+。Windows 下建议使用 `py -3.10` 显式指定解释器。
+要求 Python 3.10+。工作区约定用 purser 的虚拟环境（`../purser/.venv`，Python 3.10）执行测试与工具。
 
 ## 常用命令
 
 ```bash
-py -3.10 -m pytest
-py -3.10 -m pytest tests/test_engine.py -q
-py -3.10 -m ruff check .
-py -3.10 -m mkdocs serve -a 127.0.0.1:8001
+../purser/.venv/Scripts/python.exe -m pytest -o addopts=""
+../purser/.venv/Scripts/python.exe -m pytest tests/test_engine.py -q -o addopts=""
+../purser/.venv/Scripts/python.exe -m ruff check .
+../purser/.venv/Scripts/python.exe -m mkdocs serve -a 127.0.0.1:8001
 ```
 
-`pytest` 的 `pythonpath` 已包含 `../purser`，无需额外设置 `PYTHONPATH`。文档依赖通过 `.[docs]` 安装。
+`pytest` 的 `pythonpath` 已包含 `../purser`，无需额外设置 `PYTHONPATH`；`-o addopts=""` 用于清空环境中的默认 addopts。文档依赖通过 `.[docs]` 安装。
 
 ## 代码约定
 
 - 目标 Python 3.10，行宽 100；
 - 公开接口保持同步/异步都可调用，使用现有 `maybe_await` / `call_*` 辅助函数；
 - 新增配置项必须进入 `Settings` 字段并补 `validate()`，Scrapy 别名按需加入 `_ALIASES`；
-- 资源池统一在 `start_resources(purser_runtime)` 中通过 purser 原生 API 创建；`Task` / `Request` 只携带可序列化字段；
+- 资源池统一在 `start_resources(*, mode)` 中通过 purser 原生 API 创建；`Task` / `Request` 只携带可序列化字段；
 - 进程模式新增的类必须可在模块顶层导入（`spawn` 会重新导入）；
 - 不改变 `execution_mode` 的来源，也不新增覆盖它的配置。
 
@@ -38,8 +38,8 @@ py -3.10 -m mkdocs serve -a 127.0.0.1:8001
 | --- | --- |
 | 新公开类/函数 | `pcrawl/__init__.py`、本参考文档 |
 | 新配置项 | `Settings`、校验、配置参考、测试 |
-| 新队列后端 | `queue.py`、`CrawlerEngine` 选择逻辑、process 模式兼容 |
-| 新资源后端 | `resources.py`、`make_backend`、设计文档 |
+| 新队列实现 | `queue.py`、`CrawlerEngine` 的队列构造与 process 模式共享配置（`*_from_config`） |
+| 新资源后端 | purser 仓库；pcrawl 侧只同步 `purser_support.py` 的校验与 worker 连接、设计文档 |
 | 行为修复 | 回归测试，必要时更新指南 |
 
 ## 文档
@@ -54,7 +54,7 @@ mkdocs build --strict
 
 - 内部链接使用相对路径（`../guides/...`）；
 - 示例必须能对应现有 API，不要展示不存在的参数；
-- `process` / `redis` 相关示例要标注前置条件；
+- `process` 示例要标注前置条件：只在本机运行，队列由 `multiprocessing.Manager` 共享内存承载，类与回调必须可在模块顶层导入；
 - 行为未实现的字段不要写成已生效。
 
 ## 提交前检查

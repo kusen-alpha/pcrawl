@@ -37,7 +37,7 @@ class Task:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Task":
+    def from_dict(cls, data: dict[str, Any]) -> Task:
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex),
             route=str(data.get("route") or ""),

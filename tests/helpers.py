@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from pcrawl import (
     AsyncSpider,
     CloseSpider,
@@ -10,6 +12,13 @@ from pcrawl import (
     Spider,
     Task,
 )
+
+
+def _purser_for(mode: str):
+    pytest.importorskip("purser")
+    from purser import EmbeddedPurser, ProcessPurser
+
+    return EmbeddedPurser() if mode in ("inline", "async") else ProcessPurser()
 
 
 class ProcessItemSpider(MultiProcessSpider):
@@ -102,29 +111,35 @@ class SessionSpider(Spider):
     name = "session"
     count = 5
 
-    async def start_resources(self, purser_runtime):
-        account = purser_runtime.create_pool("account", "account", config={"max_slots": 1})
-        await account.upsert(
+    async def start_resources(self, *, mode):
+        ps = _purser_for(mode)
+        ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
+        await ps.pool("account").upsert(
             [
                 {"id": "a1", "username": "u1"},
                 {"id": "a2", "username": "u2"},
             ],
             import_validate="on_import",
         )
+        return ps
 
     def start_tasks(self):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    async def open_session(self, session):
-        session.user["account"] = (await session.acquire("account")).payload
+    async def open_session(self, ctx):
+        lease = await ctx.purser.pool("account").acquire()
+        ctx.session.leases["account"] = lease
+        ctx.session.user["account"] = lease.payload
 
     def start_requests(self, task, ctx):
-        ctx.get_lease("account").mark_used()
-        yield Item(index=task.payload["index"], account=ctx.user["account"]["username"])
+        yield Item(
+            index=task.payload["index"],
+            account=ctx.user["account"]["username"],
+        )
 
-    def close_session(self, session, reason):
-        session.user.clear()
+    def close_session(self, ctx, reason):
+        ctx.session.user.clear()
 
 
 class ProcessSessionSpider(SessionSpider):
@@ -140,31 +155,36 @@ class AutoSessionSpider(AsyncSpider):
     count = 4
     seen_modes: list[str] = []
 
-    async def start_resources(self, purser_runtime, ctx=None):
-        if ctx is not None:
-            type(self).seen_modes.append(ctx.mode)
-        account = purser_runtime.create_pool("account", "account", config={"max_slots": 1})
-        await account.upsert(
+    async def start_resources(self, *, mode):
+        type(self).seen_modes.append(mode)
+        ps = _purser_for(mode)
+        ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
+        await ps.pool("account").upsert(
             [
                 {"id": "auto-a1", "username": "auto-u1"},
                 {"id": "auto-a2", "username": "auto-u2"},
             ],
             import_validate="on_import",
         )
+        return ps
 
     def start_tasks(self):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    async def open_session(self, session):
-        session.user["account"] = (await session.acquire("account")).payload
+    async def open_session(self, ctx):
+        lease = await ctx.purser.pool("account").acquire()
+        ctx.session.leases["account"] = lease
+        ctx.session.user["account"] = lease.payload
 
     def start_requests(self, task, ctx):
-        ctx.get_lease("account").mark_used()
-        yield Item(index=task.payload["index"], account=ctx.user["account"]["username"])
+        yield Item(
+            index=task.payload["index"],
+            account=ctx.user["account"]["username"],
+        )
 
-    def close_session(self, session, reason):
-        session.user.clear()
+    def close_session(self, ctx, reason):
+        ctx.session.user.clear()
 
 
 class AutoInlineSessionSpider(AutoSessionSpider):

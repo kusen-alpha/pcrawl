@@ -14,7 +14,7 @@
     <a class="md-button" href="reference/">API 参考</a>
   </p>
   <p class="pcrawl-hero__badges">
-    <img src="https://img.shields.io/badge/version-0.1.0-009688" alt="版本 0.1.0">
+    <img src="https://img.shields.io/badge/version-0.3.0-009688" alt="版本 0.3.0">
     <img src="https://img.shields.io/badge/python-3.10%2B-009688" alt="Python 3.10+">
     <img src="https://img.shields.io/badge/license-MIT-009688" alt="MIT License">
   </p>
@@ -45,7 +45,7 @@
 
     ---
 
-    session 级和 request 级租约自动获取、续租、归还；资源类型完全由用户定义。
+    session 级租约自动获取、续租、归还；资源类型完全由用户定义。
 
     [:octicons-arrow-right-24: 资源会话](guides/resources.md)
 
@@ -102,20 +102,21 @@ pcrawl crawl simple --json
 | 目标 | 入口 |
 | --- | --- |
 | 配置项目 settings | [配置分层](guides/configuration.md) |
-| 多进程与 Redis 队列 | [队列与持久化](guides/queues.md) |
+| 多进程队列与崩溃恢复 | [队列与持久化](guides/queues.md) |
 | 优雅关闭、重试与超时 | [关闭、重试与运维](guides/operations.md) |
 | 接监控与日志 | [信号与统计](guides/observability.md) |
+| 从 Scrapy 迁移 | [从 Scrapy 迁移](guides/migration.md) |
 
 ### 我是贡献者
 
 | 目标 | 入口 |
 | --- | --- |
 | 查看签名与字段 | [参考](reference/index.md) |
-| 理解引擎与资源后端 | [设计与内部](design/index.md) |
+| 理解引擎与 purser 集成 | [设计与内部](design/index.md) |
 | 运行测试与合入门禁 | [测试与工程规范](contributing/testing.md) |
 
 ## 权威层级
 
 源码是最终权威；[参考](reference/index.md)描述公开契约；指南与设计页解释语义，可能滞后于实现。行为冲突时按此顺序采信。
 
-当前版本 `0.1.0`。
+当前版本 `0.3.0`。

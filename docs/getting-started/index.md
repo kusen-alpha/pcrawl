@@ -9,14 +9,14 @@
 | 第一次使用，只想抓一个页面 | [安装](install.md) → [第一个 Spider](quickstart.md) |
 | 已有 Scrapy 项目，想迁移组件 | 先看[执行模式](../guides/execution-modes.md)，再看[任务与请求](../guides/tasks-and-requests.md) |
 | 要接账号、代理或浏览器 | [资源会话](../guides/resources.md) |
-| 需要多进程或 Redis 队列 | [队列与持久化](../guides/queues.md) |
+| 需要多进程执行 | [队列与持久化](../guides/queues.md)（进程模式使用本机共享内存） |
 
 ## 最短路径
 
 1. [安装](install.md)：Python ≥ 3.10；需要资源调度时安装 purser。
 2. [第一个 Spider](quickstart.md)：`pcrawl startproject` 建项目，`pcrawl genspider` 生成 Spider，`pcrawl crawl` 运行。
 3. 理解两个边界：**执行模式由 Spider 类决定**，**Task 与 Request 分属两条队列**。
-4. 需要资源时进入[资源会话](../guides/resources.md)，需要横向扩展时进入[执行模式](../guides/execution-modes.md)。
+4. 需要资源时进入[资源会话](../guides/resources.md)，需要多进程并发时进入[执行模式](../guides/execution-modes.md)。
 
 ## 完成之后
 

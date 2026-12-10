@@ -11,17 +11,17 @@ start_urls ──> 基类 start_tasks ──> TaskQueue ──┐
                                                  ├─ round-robin claim ──> WorkerRuntime
 重写 start_requests() ───────────> RequestQueue ─┘
                                                  │
-                                                 ├─ WorkerSession（session 级资源租约 + 用户对象）
-                                                 └─ RequestLeaseGroup（request 级资源租约）
+                                                 ├─ WorkerSession（purser 租约 + session.user）
+                                                 └─ Request（download → callback → 结果处理）
 ```
 
-* `Task`：持久化的业务单位，只保存 `payload`、`route`、`priority` 等业务字段，不含 HTTP 字段。
+* `Task`：可序列化的业务单位，只保存 `payload`、`route`、`priority` 等业务字段，不含 HTTP 字段。
 * `Request` / `Response`：独立调度、独立重试的 HTTP 单位，命名和用法与 Scrapy 对齐。
 * `TaskQueue` / `RequestQueue`：两类队列各自消费；worker 在两者之间轮转，任务与请求互不阻塞。
 * `start_urls` 默认走完整链路：基类 `start_tasks` 生成 `Task`，基类 `start_requests` 再生成 `Request`。只有重写 `start_tasks` / `start_requests` 时，对应阶段才走子类逻辑。
-* `PurserRuntime`：`start_resources(purser_runtime)` 收到的 purser 形状门面，负责 adapter、建池和导入；不声明“资源是什么”。
-* `WorkerSession`：一次 worker 会话的租约集合，加上 `session.user` 供 Spider 保存自己的浏览器/账号对象；回调中主要使用 `ctx.get_lease()` 和 `ctx.user`。
-* `LeaseHandle`：框架托管的租约视图，提供 `payload`、`resource`、`mark_used()`、`renew()`、`release()`。
+* `start_resources(*, mode)`：接收执行模式，返回 `EmbeddedPurser` / `ProcessPurser` / `SyncProcessPurser` / `None`；引擎按 `purser_mode` 校验并负责启动与关闭，pcrawl 不包装 purser。
+* `ctx.purser`：`inline` / `async` 就是返回的 purser 实例；`thread` / `process` 是官方 `worker(address)` 句柄（父对象是 `ProcessPurser` 用 `ProcessPurser.worker`，是 `SyncProcessPurser` 用 `SyncProcessPurser.worker`）；`ctx.purser.pool(name)` 与单独使用 purser 相同。
+* `WorkerSession`：`ctx.session.leases` 按池名存放本会话租约，`ctx.session.user` 存浏览器/账号等本地对象；会话结束框架自动归还租约。
 
 ## 安装
 
@@ -33,7 +33,7 @@ pip install -e ../purser
 pip install -e .[dev]
 ```
 
-没有 purser 也可以运行普通 HTTP 采集；`purser_mode="auto"` 在没有资源池时会自动关闭资源后端。
+没有 purser 也可以运行普通 HTTP 采集；不实现 `start_resources` 或让它返回 `None` 时不会启动任何 purser。
 
 ## 快速开始
 
@@ -92,9 +92,14 @@ settings["CUSTOM_EXTENSION_KEY"]           # {"enabled": True}
 | `TASK_MAX_RETRIES` | `task_max_retries` |
 | `TASK_RETRY_DELAY` | `task_retry_delay` |
 | `REQUEST_DEDUP_TTL` | `request_dedup_ttl` |
+| `INFLIGHT_TIMEOUT` | `inflight_timeout` |
+| `WORKER_RESTART_LIMIT` | `worker_restart_limit` |
+| `ROBOTSTXT_OBEY` / `ROBOTSTXT_CACHE_TTL` | `robotstxt_obey` / `robotstxt_cache_ttl` |
+| `STATS_INTERVAL` / `STATS_EXPORTERS` | `stats_interval` / `stats_exporters` |
 | `DOWNLOAD_TIMEOUT` | `download_timeout` |
 | `USER_AGENT` | `user_agent` |
 | `DOWNLOADER_MIDDLEWARES` | `downloader_middlewares` |
+| `DOWNLOADER` | `downloader` |
 | `SPIDER_MIDDLEWARES` | `spider_middlewares` |
 | `SPIDER_MODULES` | `spider_modules` |
 | `ITEM_PIPELINES` | `item_pipelines` |
@@ -176,7 +181,8 @@ stats = engine.run()
 | `LOG_STDOUT` | `False` | 把 `print` 输出重定向到日志 |
 | `LOG_INSTALL_ROOT_HANDLER` | `True` | 是否安装 root handler |
 | `LOG_FORMATTER` | `pcrawl.logformatter:LogFormatter` | 请求 crawled/dropped 日志格式 |
-| `STATS_INTERVAL` | `0.0` | `>0` 时按秒周期输出统计 |
+| `STATS_INTERVAL` | `10.0` | 统计采样周期（秒）；`0` 关闭周期采样，结束时仍会导出一次 |
+| `STATS_EXPORTERS` | `()` | 统计导出器（组件路径或实例），需实现 `export(stats)` |
 
 ```bash
 pcrawl crawl example --loglevel DEBUG --logfile run.log
@@ -184,6 +190,8 @@ pcrawl crawl example -s LOG_FORMAT='%(asctime)s [%(spider)s] %(message)s'
 ```
 
 `Spider.logger` 是带 `spider` 字段的 `logging.LoggerAdapter`；`%(spider)s` 在非 spider 记录中显示为 `-`。请求成功记 DEBUG `Crawled (<status>) <url>`，最终丢弃记 WARNING `Dropped <url>: <reason>`。日志记录同时计入 `log_count/<LEVEL>` 统计。
+
+`STATS_INTERVAL > 0` 时引擎按周期采样统计，并补充各资源池的 `pool.<name>.*` 指标（`total`、`active_leases`、`waiting`、`counts.<state>` 等）；`STATS_EXPORTERS` 中的导出器在每次采样和结束时收到同一份统计快照。
 
 ## Spider 发现
 
@@ -221,7 +229,7 @@ class MyAsyncSpider(AsyncSpider):
     }
 ```
 
-要切换执行方式，直接继承对应的 Spider 类，例如把 `AsyncSpider` 换成 `MultiThreadSpider`。默认 `Spider` 就是同步入口，`inline` 模式仍运行在 asyncio 事件循环上。`MultiProcessSpider` 要求共享内存或 Redis 队列。资源后端默认 `purser_mode="auto"`，线程/进程模式会自动切换到 `LocalScheduler`，用户不需要改 `start_resources`。
+要切换执行方式，直接继承对应的 Spider 类，例如把 `AsyncSpider` 换成 `MultiThreadSpider`。默认 `Spider` 就是同步入口，`inline` 模式仍运行在 asyncio 事件循环上。`MultiProcessSpider` 只在本机运行，任务与请求队列由 `multiprocessing.Manager` 的共享内存提供，不依赖外部服务。`start_resources` 会收到当前执行模式：`inline` / `async` 返回 `EmbeddedPurser`，`thread` / `process` 返回 `ProcessPurser` 或 `SyncProcessPurser`；`purser_mode` 只做校验。
 
 ## 最小 Spider
 
@@ -274,12 +282,12 @@ def parse_detail(self, response):
 
 | 钩子 | 调用时机 | 范围 |
 | --- | --- | --- |
-| `open_spider()` | 资源启动完成、`start_tasks` 之前 | 每次运行一次，父进程 |
-| `close_spider(reason)` | worker 结束、队列和资源关闭之前 | 每次运行一次，父进程 |
-| `open_session(session, ctx=None)` | 每个 worker 取得 session 资源之后 | 每个 worker 会话 |
-| `close_session(session, reason, ctx=None)` | session 释放资源之前 | 每个 worker 会话 |
+| `open_spider()` | `start_resources` 完成、`start_tasks` 之前 | 每次运行一次，父进程 |
+| `close_spider(reason)` | worker 结束、队列和 purser 关闭之前 | 每次运行一次，父进程 |
+| `open_session(ctx)` | 每个 worker 会话开始、第一次 claim 之前 | 每个 worker 会话 |
+| `close_session(ctx, reason)` | 会话结束、框架归还租约之前 | 每个 worker 会话 |
 
-`close_spider` 的 `reason` 在正常结束时为 `"finished"`，运行抛出异常时为 `"error"`；在回调、`start_requests` 或 Item Pipeline 中抛出 `CloseSpider("reason")` 时为该自定义值。`CloseSpider` 会让所有 worker 优雅停止，当前 task/request 直接丢弃而不重试。两个 Spider 级钩子都支持同步或 `async def` 实现。`thread` / `process` 模式下每个 worker 会创建自己的 Spider 实例，但不会重复执行 `open_spider` / `close_spider`；worker 本地状态请放在 `open_session` / `session.user`。
+`close_spider` 的 `reason` 在正常结束时为 `"finished"`，运行抛出异常时为 `"error"`，接收到 `SIGINT` / `SIGTERM` / `SIGBREAK` 后优雅关闭时为 `"shutdown"`；在回调、`start_requests` 或 Item Pipeline 中抛出 `CloseSpider("reason")` 时为该自定义值。`CloseSpider` 会让所有 worker 优雅停止，当前 task/request 直接丢弃而不重试。两个 Spider 级钩子都支持同步或 `async def` 实现。`thread` / `process` 模式下每个 worker 会创建自己的 Spider 实例，但不会重复执行 `open_spider` / `close_spider`；worker 本地状态请放在 `open_session` / `ctx.session.user`。
 
 ```python
 class MySpider(AsyncSpider):
@@ -365,76 +373,100 @@ settings = Settings(
 * 设置 `errback` 后，失败会交给 errback 处理，不再自动重试；errback 收到 `RequestFailure(request, exception, response, retries)`。
 * 重试次数耗尽后请求被丢弃并记录 `request_dropped`；去重过滤记录 `request_filtered`。
 
-队列默认按入队顺序 FIFO 消费。`Settings(queue_order="priority")` 会按 `priority` 排序，内存、共享内存和 Redis 队列都支持；同优先级内保持入队顺序。`start_tasks` 仍在 worker 启动前一次性灌入任务，流式生产和背压留到后续版本。
+队列默认按入队顺序 FIFO 消费。`Settings(queue_order="priority")` 会按 `priority` 排序，内存队列与共享内存队列都支持；同优先级内保持入队顺序。`start_tasks` 流式灌入任务，`task_seed_high_watermark`（默认 `1000`）为队列高水位，触顶时暂停生产，`0` 关闭背压。
 
 ## 资源会话
 
-资源类型不内置。`start_resources(purser_runtime)` 收到的 `purser_runtime` 与 `Purser` 同名同形：`register_adapter()`、`create_pool()`、`ensure_pool()`（幂等取或建）直接返回池对象，后续全部用 purser 原生池 API：`pool.upsert()`、`pool.stats()`、`pool.ban()` 等。与原生 purser 用法只有三点不同：引擎负责构造、启动和关闭后端；租约走 `ctx.get_pool()` / `session.acquire()` / `session.lease()` / `Request.resources`；`purser_runtime` 是 pcrawl 的选择器，不是 purser 自带类型。引擎按执行模式自动选择具体实现：
+资源类型不内置。`start_resources(self, *, mode)` 拿到当前执行模式，构造并返回 `EmbeddedPurser`（`inline` / `async`）或 `ProcessPurser` / `SyncProcessPurser`（`thread` / `process`，同步句柄选 `SyncProcessPurser`），也可以返回 `None` 不启用资源。之后全部是 purser 原生 API：`create_pool()`、`pool(name)`（即 `get_pool` 的别名）、`upsert()`、`acquire()`、`admin.ban()` 等，签名与单独使用 purser 一致。
 
-* `inline` / `async`：进程内 `Purser`
-* `thread` / `process`：父进程 `LocalScheduler`，worker 通过 IPC 连接
-* 没有创建池：自动关闭资源后端
+引擎只做三件事：按 `purser_mode` 校验返回值，启动与关闭 purser，在会话结束时归还 `ctx.session.leases` 中登记的租约。
 
 ```python
 from pcrawl import AsyncSpider, Item, Settings, Task
-from purser import AcquireRequest
+from purser import AcquireRequest, EmbeddedPurser, ProcessPurser
 
 
 class AccountSpider(AsyncSpider):
-    custom_settings = Settings(workers=2, resource_wait_timeout=5)
+    custom_settings = Settings(workers=2, resource_retries=5)
 
-    async def start_resources(self, purser_runtime):
-        account = purser_runtime.create_pool("account", "account", config={"max_slots": 1})
-        await account.upsert(
+    async def start_resources(self, *, mode):
+        ps = EmbeddedPurser() if mode in ("inline", "async") else ProcessPurser()
+        ps.create_pool(
+            "account",
+            "account",
+            acquire_mode="lease",
+            max_slots=1,
+            wait_timeout=30,
+        )
+        await ps.pool("account").upsert(
             [
                 {"id": "a1", "username": "u1"},
                 {"id": "a2", "username": "u2"},
             ],
             import_validate="on_import",
         )
+        return ps
 
     def start_tasks(self):
         yield Task(payload={"query": "x"})
 
-    async def open_session(self, session):
-        account = await session.acquire(
-            "account",
-            AcquireRequest(use_limit=10),
+    async def open_session(self, ctx):
+        lease = await ctx.purser.pool("account").acquire(
+            AcquireRequest(use_limit=10, timeout=30)
         )
-        session.user["account"] = account.payload
+        ctx.session.leases["account"] = lease
+        ctx.session.user["account"] = lease.payload
 
     async def start_requests(self, task, ctx):
         # browser = await create_browser(ctx.user["account"])  # 用户代码
         yield Item(query=task.payload["query"], account=ctx.user["account"]["username"])
 
-    def close_session(self, session, reason):
-        session.user.clear()
+    def close_session(self, ctx, reason):
+        ctx.session.user.clear()
 ```
 
-`session.acquire(pool, req=None, **overrides)` 的第二个参数接受 `purser.AcquireRequest`、等价 mapping，或用关键字覆盖：
+`purser_mode` 只控制校验强度：
+
+| 值 | 行为 |
+| --- | --- |
+| `auto`（默认） | 只校验返回值类型与执行模式兼容 |
+| `off` | 禁止 `start_resources` 返回 purser |
+| `embedded` | 要求 `EmbeddedPurser`，且执行模式为 `inline` / `async` |
+| `local` | 要求 `ProcessPurser` 或 `SyncProcessPurser` |
+
+`thread` / `process` + `purser_mode="embedded"` 在构造引擎时报 `ConfigError`。
+
+会话钩子全部收取 `SpiderContext`：
 
 ```python
-await session.acquire("account", AcquireRequest(tags=["cn"], use_limit=10))
-await session.acquire("account", {"tags": ["cn"], "use_limit": 10})
-await session.acquire("account", use_limit=10)
+async def open_session(self, ctx):           # 取租约、建立浏览器/登录态
+async def close_session(self, ctx, reason):  # 收尾；reason 说明结束原因
+def session_routes(self, ctx):               # 可选：限制该会话能领取的 route
 ```
 
-`consumer` 由 pcrawl 按 `worker_id:session_id` 注入。请求级租约写在 `Request(resources={...})` 中，与 session 级使用同一个 `AcquireRequest` 形状。回调侧的池门面是 `ctx.get_pool(name)` 返回的 `ManagedPool`：`acquire()` / `release()` / `renew()` / `lease()` 自动登记到当前 session 或 request（请求级优先），其余管理方法原样转发。`create_pool()` 返回的原始池以及它的 `acquire()` / `release()` / `renew()` / `lease()` 只用于 provisioning、查询和运维，不属于可移植子集；local 模式调用会抛 `ConfigError`。
+`ctx.session.leases` 中的租约在会话结束时由框架归还；手动提前归还用 `await ctx.session.release(name, outcome=...)`。
 
-`thread` / `process` 下 `create_pool()` 返回 `RemotePool`：`stats()`、`counts(by_name=True)`、`get()`、`query()`、`leases()`、`upsert()` 等与 embedded 同名同形，导入返回 `ImportReport`，读取返回 `Resource` 或租约对象。local 读取是 describe 快照，payload 默认脱敏。`thread` / `process` 的 adapter 需可导入，带参数实例用 `purser.AdapterSpec.of(...)`。
+资源不可用与租约丢失都由 purser 异常驱动：
 
-后端参数不再写在资源声明里，改用 `Settings(purser_storage=..., purser_coordination=..., purser_sqlite_path=..., purser_redis_url=...)`。`start_resources` 中的 `upsert()` 会自动启动 embedded `Purser`，可以直接 `await` 数据库或 API 读取再导入。
+| 情况 | purser 异常 | 框架动作 |
+| --- | --- | --- |
+| 暂无可用资源 | `PoolEmpty` / `PoolExhausted` / `QuotaExceeded` / `NoSuitableResource` | 每 0.5 秒重试打开会话，最多 `resource_retries` 次；排队等待由 purser 的 `AcquireRequest(timeout=...)` / `wait_timeout` 完成 |
+| 租约丢失 / 过期 / 被撤销 | `LeaseLost` / `LeaseExpired` / `LeaseRevoked` | 回收会话，当前条目重新排队 |
+| 资源被封禁 | 由你的代码处理 | 见下方两步写法 |
+
+封禁是两步：`await lease.release(outcome=UsageOutcome.BANNED)` 只记录本次租约结果，`await ctx.purser.pool(name).admin.ban(lease.rid, reason=...)` 才把资源移出可租集合；随后 `ctx.invalidate(UsageOutcome.BANNED)` 让当前会话收尾后重建并换到下一个资源。
 
 `start_resources` 只负责 provisioning，不创建 live 浏览器、账号连接或代理客户端；这些对象应在 `open_session` 取得租约后再创建。
 
 ### 自定义 Resource
 
-`upsert()` 既接受普通 dict，也接受 `purser.core.resource.Resource` 子类实例。自定义类型先注册 adapter，再创建同 `kind` 的池：
+`upsert()` 既接受普通 dict，也接受 `purser.core.resource.Resource` 子类实例。自定义类型先注册 adapter（传实例），再创建同 `kind` 的池：
 
 ```python
 from dataclasses import dataclass
 from typing import Annotated
 
+from purser import EmbeddedPurser, ProcessPurser
 from purser.adapters.base import ResourceAdapter
 from purser.core.resource import PayloadField, Resource
 from pcrawl import AsyncSpider
@@ -452,10 +484,11 @@ class DeviceAdapter(ResourceAdapter):
 
 
 class DeviceSpider(AsyncSpider):
-    async def start_resources(self, purser_runtime):
-        purser_runtime.register_adapter(DeviceAdapter())
-        device = purser_runtime.create_pool("device", "device", config={"max_slots": 1})
-        await device.upsert(
+    async def start_resources(self, *, mode):
+        ps = EmbeddedPurser() if mode in ("inline", "async") else ProcessPurser()
+        ps.register_adapter(DeviceAdapter())
+        ps.create_pool("device", "device", acquire_mode="lease", max_slots=1)
+        await ps.pool("device").upsert(
             [
                 {"id": "device-2", "serial": "SN-2", "region": "us"},
                 DeviceResource(
@@ -467,83 +500,79 @@ class DeviceSpider(AsyncSpider):
             ],
             import_validate="on_import",
         )
+        return ps
 
-    async def open_session(self, session):
-        device = await session.acquire("device")
+    async def open_session(self, ctx):
+        lease = await ctx.purser.pool("device").acquire()
+        ctx.session.leases["device"] = lease
         # 四种模式统一从 payload 读取业务字段
-        session.user["device"] = device.payload
+        ctx.session.user["device"] = lease.payload
 ```
 
-`LeaseHandle.resource` 在四种模式下都会恢复为 adapter 声明的资源类：`embedded` 直接复用原对象，`thread` / `process` 通过 adapter 的 `resource_class` 注册类型；进程模式要求资源类可从 `module:qualname` 导入，未注册的 kind 才会退回通用 `Resource` 并以 `LeaseHandle.payload` 为准。`import_validate="on_import"` 让导入的资源立即可租；否则资源会保持 `NEW`，worker 会等待。`thread` / `process` 模式下的 adapter 应使用可导入的类或字符串路径，不要使用局部类、闭包或带不可序列化状态的实例。
+`lease.resource` 在四种模式下都会恢复为 adapter 声明的资源类：`inline` / `async` 直接复用原对象；`thread` / `process` 由引擎把 `kind → module:qualname` 传给 worker，再经对应的 `worker(...)` 入口注册类型重建。因此跨线程/进程时资源类必须可从模块路径导入，不要使用局部类、闭包或不可序列化状态的实例；adapter 带构造参数时用 `purser.AdapterSpec.of(...)`。`import_validate="on_import"` 让导入的资源立即可租；否则资源保持 `NEW`，worker 会等待。
 
-框架负责：
+浏览器、页面、登录状态、代理客户端都不在框架内。租约续约、`use_limit` 判定与租约过期全部由 purser 负责（默认按 `lease_ttl / 3` 心跳）。
 
-* 根据 Spider 模式选择 embedded 或 local 资源后端；
-* 启动/关闭 worker 前获取和释放 session 资源；
-* HTTP 请求从下载到 callback / errback / yield 处理结束期间持有 request 资源；
-* 在 session 生命周期内按 `lease_ttl / 3` 自动续租；
-* 把 `ResourceOutcome` 回传给 purser（成功、限流、封禁、验证码等）；
-* `use_limit` 超限时抛出 `ResourceInvalid(QUOTA_EXHAUSTED)`，当前会话被释放并重建；
-* `LeaseHandle.renew()` 续租。
-
-浏览器、页面、登录状态、代理客户端都不在框架内。
-
-`inline` / `async` 共用一个 `Spider` 实例；`thread` 每个线程、`process` 每个子进程创建独立实例。队列、`Stats`、信号仍然共享。Spider 属性是 worker 本地状态，session 级状态放 `session.user`；不要依赖跨 worker 共享的可变属性。一个 Task 派生出的 Request 不保证回到同一 worker，task 级上下文请放 `Task.payload`、`Request.meta` 或请求级资源。
+`inline` / `async` 共用一个 `Spider` 实例；`thread` 每个线程、`process` 每个子进程创建独立实例。队列、`Stats`、信号仍然共享。Spider 属性是 worker 本地状态，会话状态放 `ctx.session.user`；不要依赖跨 worker 共享的可变属性。一个 Task 派生出的 Request 不保证回到同一 worker，需要亲和时用 `route`（见 [路由与亲和](docs/guides/queues.md#路由与亲和)）。
 
 ## 执行模式
 
-| Spider 类 | mode | 并发单位 | 资源后端 |
+| Spider 类 | mode | 并发单位 | `start_resources` 返回值 |
 | --- | --- | --- | --- |
-| `Spider` | `inline` | 单事件循环、单任务顺序执行 | 自动 `embedded` |
-| `AsyncSpider` | `async` | 单事件循环、`workers` 个 runtime 协程 | 自动 `embedded` |
-| `MultiThreadSpider` | `thread` | `workers` 个 OS 线程，每线程独立事件循环 | 自动 `local` |
-| `MultiProcessSpider` | `process` | `workers` 个长驻子进程 + supervisor | 自动 `local` |
+| `Spider` | `inline` | 单事件循环、单任务顺序执行 | `EmbeddedPurser` |
+| `AsyncSpider` | `async` | 单事件循环、`workers` 个 runtime 协程 | `EmbeddedPurser` |
+| `MultiThreadSpider` | `thread` | `workers` 个 OS 线程，每线程独立事件循环 | `ProcessPurser` / `SyncProcessPurser` |
+| `MultiProcessSpider` | `process` | `workers` 个长驻子进程 + supervisor | `ProcessPurser` / `SyncProcessPurser` |
 
 `purser_mode` 默认是 `auto`。显式设置 `purser_mode="embedded"` 时，`thread` / `process` 会直接报错；普通项目不需要设置这个字段。
 
 ```python
+from purser import ProcessPurser
+
 from pcrawl import MultiProcessSpider, Settings
 
 
 class MyProcessSpider(MultiProcessSpider):
     custom_settings = Settings(workers=4)
 
-    async def start_resources(self, purser_runtime):
-        purser_runtime.create_pool("account", "account", config={"max_slots": 1})
+    async def start_resources(self, *, mode):
+        ps = ProcessPurser()
+        ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
+        return ps
 ```
 
-进程模式默认用 `multiprocessing.Manager` 同时共享任务队列和请求队列，适合本地示例和测试，但没有崩溃恢复。生产环境请使用 Redis（任务与请求队列会同时切换）：
+进程模式用 `multiprocessing.Manager` 同时共享任务队列和请求队列，只依赖本机共享内存，不需要任何外部消息中间件。pcrawl 面向单主机：需要分布式执行时，请让 `start_tasks` 从外部任务源读取，而不是替换队列后端。
 
 ```python
 from pcrawl import MultiProcessSpider, Settings
 
 
-class MyRedisProcessSpider(MultiProcessSpider):
-    custom_settings = Settings(
-        workers=8,
-        queue_backend="redis",
-        redis_url="redis://localhost:6379/0",
-    )
+class MyReliableProcessSpider(MultiProcessSpider):
+    custom_settings = Settings(workers=8, worker_restart_limit=2)
 ```
 
-进程 worker 是长驻进程，由 supervisor 统一启动、等待和超时终止；当前版本不会自动重启崩溃 worker。
+进程 worker 是长驻进程，由 supervisor 统一启动、等待和超时终止：
+
+* **崩溃重启**：worker 异常退出时，supervisor 先按 worker 身份立即回收其未 ack 的领取（claim），再重启该 worker；重启次数受 `worker_restart_limit`（默认 `1`）限制，超过上限抛 `WorkerError`。
+* **在途心跳与回收**：存活 worker 按 `INFLIGHT_TIMEOUT / 3` 周期性发送心跳，延长在途条目的回收期限；心跳缺失超过 `INFLIGHT_TIMEOUT`（默认 `300` 秒）的条目会被其他 worker 的例行检查重新入队。
+* **优雅关闭**：收到 `SIGINT` / `SIGTERM` / `SIGBREAK` 后停止领取，并对本 worker 在途的条目显式 `nack` 回队列，`close_spider` 的 reason 为 `"shutdown"`。
 
 下载器默认 `trust_env=False`，不会读取系统 `HTTP_PROXY` / `NO_PROXY`。需要环境代理时显式设置 `Settings(trust_env=True)`。
 
 ## 组件与钩子
 
-* `open_spider()` / `close_spider(reason)`：整个运行前后各一次，父进程执行；`reason` 为 `finished`、`error` 或 `CloseSpider` 携带的自定义值。
+* `open_spider()` / `close_spider(reason)`：整个运行前后各一次，父进程执行；`reason` 为 `finished`、`error`、`shutdown` 或 `CloseSpider` 携带的自定义值。
 * `start_urls` / `start_tasks(ctx)`：基类 `start_tasks` 把每个 URL 转成 `Task`；重写后走自定义任务来源，只 yield `Task`。
 * `start_requests(task, ctx)`：基类版本把 `task.payload["url"]` 转成 `Request`；重写后可构造任意 `Request` / `Item` / 后续 `Task`。
 * `start_requests(self)`：零参数重写，一次性产出初始 `Request`。
 * `parse(response[, ctx])`：默认 HTTP 解析入口。
-* `open_session(session[, ctx])` / `close_session(session, reason[, ctx])`：用户资源对象的创建和销毁。
-* `session_routes(session[, ctx])`：返回该会话可领取的 route 集合，会话每次重建都会重新计算；`None`/空集合表示不限，受限会话不领 `route=""` 的条目。详见 [路由与亲和](docs/guides/queues.md#路由与亲和)。
-* `bind_resource(request, name, handle[, ctx])`：把 request 级租约暴露给下载器中间件；默认写入 JSON 安全快照。
-* `start_resources(purser_runtime[, ctx])`：用 purser 原生 API 注册 adapter、创建池、导入记录；四种执行模式共用。
+* `open_session(ctx)` / `close_session(ctx, reason)`：用 purser 原生 API 取租约、建立资源对象并在会话结束时收尾。
+* `session_routes(ctx)`：返回该会话可领取的 route 集合，会话每次重建都会重新计算；`None`/空集合表示不限，受限会话不领 `route=""` 的条目。详见 [路由与亲和](docs/guides/queues.md#路由与亲和)。
+* `start_resources(*, mode)`：按执行模式构造并返回 `EmbeddedPurser` / `ProcessPurser` / `SyncProcessPurser` / `None`，用 purser 原生 API 注册 adapter、创建池、导入记录。
 * `on_task_error(task, exc, ctx)`：自定义任务失败处理。
+* `on_task_dropped(task, exc, ctx)` / `on_request_dropped(request, failure, ctx)`：条目最终丢弃时的钩子，同时发出 `TASK_DROPPED` / `REQUEST_DROPPED` 信号。
 
-采集期用 `ctx.get_lease(name)` 取 live `LeaseHandle`（请求级优先，其次会话级），用 `ctx.get_pool(name)` 访问 `ManagedPool`：租约方法登记到 session/request，读取与管理方法转发给底层原始池（embedded 为原生 `ResourcePool`，local 为 `RemotePool`）。
+采集期直接用 `ctx.purser.pool(name)` 操作池（与单独使用 purser 相同），用 `ctx.session.leases` / `ctx.session.user` 读写本会话的租约与本地对象。
 
 中间件和 Pipeline 的钩子同时兼容 Scrapy 写法和可选的 `ctx`：
 
@@ -586,24 +615,23 @@ settings = Settings(
 
 组件也接受原来的序列写法，序列中的顺序就是执行顺序。字典写法与 Scrapy 一致：数字越小越先执行；`process_response`、`close` 等反向钩子按相反顺序执行。`thread` / `process` 建议使用类或字符串路径以获得每 worker 独立实例；直接传实例时，thread 模式下实例会被所有 worker 共享，实例和闭包也不保证可跨进程序列化。
 
+## HTTP 行为
+
+* **会话 Cookie**：每个 worker 会话持有独立的 `ctx.session.cookies`（`CookieJar`），下载器自动记录响应 `Set-Cookie` 并在后续请求中回放；匹配按域名，`Path` / `Secure` / `SameSite` 只解析不强制。
+* **robots.txt**：`ROBOTSTXT_OBEY=True`（默认关闭）后，worker 通过同一下载器抓取并缓存 `robots.txt`，缓存时长由 `ROBOTSTXT_CACHE_TTL`（默认 `3600` 秒）控制；被规则拒绝的请求计入 `request_robotstxt_forbidden`。
+* **按域名限速**：`DOWNLOAD_DELAY`、`RANDOMIZE_DOWNLOAD_DELAY`、`CONCURRENT_REQUESTS_PER_DOMAIN` 与 `AUTOTHROTTLE_*` 由父进程统一协调，四种执行模式共享同一份按域名状态，`thread` / `process` 不会各自放大配额。
+* **代理与自定义下载器**：`Request.meta["proxy"]` 按代理值复用独立的 httpx client，可配合租约做逐账号/逐代理轮换；`Settings(downloader=...)` 或 `DOWNLOADER` 可整体替换下载器（实例、类或工厂，类可定义 `from_settings(settings, throttle=...)`），替换对象需实现 `fetch` / `close` 并接受框架写入的 `cookies`。
+
 ## 队列
 
-任务与请求各自使用独立队列；`Settings(queue_backend="redis")` 会同时把两者切到 Redis。
+队列实现由执行模式决定，没有独立的队列后端配置：`inline` / `async` / `thread` 使用进程内队列，`process` 使用 `multiprocessing.Manager` 提供的共享内存队列。
 
 | 实现 | 适用模式 | 特性 |
 | --- | --- | --- |
-| `MemoryTaskQueue` / `MemoryRequestQueue` | 单进程 | 线程安全、FIFO/priority；请求队列带去重和延迟重试 |
-| `SharedMemoryTaskQueue` / `SharedMemoryRequestQueue` | 进程模式 | `Manager` 共享列表和锁，无可见性超时 |
-| `RedisTaskQueue` / `RedisRequestQueue` | 进程/分布式 | 按 route 分 zset、`processing` 可见性超时、延迟重试；请求队列额外持久化去重指纹 |
+| `MemoryTaskQueue` / `MemoryRequestQueue` | inline / async / thread | 线程安全、FIFO/priority；请求队列带去重和延迟重试 |
+| `SharedMemoryTaskQueue` / `SharedMemoryRequestQueue` | process | 共享列表、锁与在途表；按 worker 身份记录领取，支持心跳延长与超时回收 |
 
-Redis 键布局：
-
-```text
-<pcrawl key>:tasks:{routes,queue:<route>,data,processing,deadline,delayed,delayed:data,seq}
-<pcrawl key>:requests:{routes,queue:<route>,data,processing,deadline,delayed,delayed:data,dedup,seq}
-```
-
-`queue_order="priority"` 在三种队列上都生效；同优先级内保持入队顺序。请求队列的可见性超时用于 worker 崩溃后的回收，生产环境建议使用 Redis。
+`queue_order="priority"` 在两种实现上都生效；同优先级内保持入队顺序。共享内存队列把领取记录写入共享的在途表，worker 按 `INFLIGHT_TIMEOUT / 3` 发送心跳延长期限：worker 崩溃时 supervisor 立即按其身份回收，进程意外失联时由 `INFLIGHT_TIMEOUT`（默认 `300` 秒）兜底。
 
 ## 文档
 
@@ -633,8 +661,14 @@ pcrawl/
     log.py           # configure_logging、handler、SpiderLoggerAdapter、log_stats
     logformatter.py  # crawled / dropped 日志格式
     templates/       # startproject / genspider 模板
-    resources.py     # PurserRuntime、WorkerSession、LeaseHandle、ManagedPool、RemotePool、后端
-    queue.py         # 任务/请求队列：memory / shared / redis
+    session.py       # WorkerSession：会话租约与本地状态
+    purser_support.py  # purser 返回校验、worker 连接、资源类型还原
+    feed.py          # worker 临时文件合并导出
+    queue.py         # 任务/请求队列：memory / shared（共享内存）
+    throttle.py      # 按域名限速与自适应退避，四种模式共享
+    cookies.py       # 会话级 CookieJar
+    robots.py        # robots.txt 缓存与判定
+    protocols.py     # 中间件与组件协议
     http.py          # Request、Response、RequestFailure
     task.py          # Task
     utils.py         # 回调签名适配、去重指纹、可序列化回调
@@ -651,10 +685,10 @@ pcrawl/
 ## 已知边界
 
 * 资源对象不内置；`account`/`proxy`/浏览器都是 Spider 用户代码。
-* `purser_mode` 默认 `auto`；线程/进程自动使用同进程 `LocalScheduler`，跨主机调度仍不在 MVP 内。
-* 只映射了一部分 Scrapy 配置名；`CONCURRENT_REQUESTS_PER_DOMAIN`、`DOWNLOAD_DELAY`、`AUTOTHROTTLE_*` 等未实现，写入后只会作为扩展键保存，不会改变运行时。
+* `purser_mode` 默认 `auto` 只做返回值校验；`thread` / `process` 需要返回 `ProcessPurser` 或 `SyncProcessPurser`（本地调度进程），跨主机调度仍不在 MVP 内。
+* 只映射了一部分 Scrapy 配置名；未识别的名称只会作为扩展键保存，可用 `get()` 读取，不会改变运行时。
 * `thread` / `process` 模式下信号处理器和 Spider 实例在每个 worker 内独立；Spider 级 `open_spider` / `close_spider` 只在父实例执行一次，主进程只汇总统计。
 * 请求去重只对入队请求生效；已经出队、正在处理的请求不会因重复入队被撤回。默认指纹不包含 headers，需要按会话/代理区分时请设置 `dont_filter=True` 并自行去重。
-* `start_tasks` 只在 worker 启动前执行一次，暂不支持运行中持续生产和背压。
-* Redis 请求队列的 `Retry-After` 只解析秒数形式，不支持 HTTP-date。
-* 分布式跨主机调度、purser serve、worker 自动重启不在当前 MVP 内。
+* `start_tasks` 流式生产：产出即入队，`task_seed_high_watermark > 0` 时达到高水位暂停生产，`0` 关闭背压。
+* `Retry-After` 只解析秒数形式，不支持 HTTP-date。
+* 跨主机分发与 purser serve 不在当前范围内：pcrawl 是单主机运行时，需要横向扩展时请在 `start_tasks` 中对接外部任务源；进程 worker 的异常重启由 `worker_restart_limit` 控制。

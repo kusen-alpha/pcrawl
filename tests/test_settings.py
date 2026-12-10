@@ -248,6 +248,24 @@ def test_invalid_log_settings_are_rejected() -> None:
         Settings(stats_interval=-1).validate()
 
 
+def test_retired_queue_settings_are_rejected() -> None:
+    with pytest.raises(ConfigError, match="QUEUE_BACKEND"):
+        Settings(QUEUE_BACKEND="memory").validate()
+    with pytest.raises(ConfigError, match="Redis queues were removed"):
+        Settings(REDIS_URL="redis://localhost/0").validate()
+    with pytest.raises(ConfigError, match="INFLIGHT_TIMEOUT"):
+        Settings(VISIBILITY_TIMEOUT=10).validate()
+
+
+def test_inflight_and_dedup_settings_are_validated() -> None:
+    with pytest.raises(ConfigError, match="inflight_timeout"):
+        Settings(inflight_timeout=0).validate()
+    with pytest.raises(ConfigError, match="request_dedup_capacity"):
+        Settings(request_dedup_capacity=-1).validate()
+    with pytest.raises(ConfigError, match="robotstxt_cache_ttl"):
+        Settings(robotstxt_cache_ttl=-1).validate()
+
+
 def test_replace_copies_mutable_log_levels() -> None:
     settings = Settings(LOG_LEVELS={"httpx": "DEBUG"})
 

@@ -5,22 +5,35 @@
 | 文件 | 覆盖 |
 | --- | --- |
 | `tests/test_settings.py` | 分层、别名、显式值与校验 |
-| `tests/test_engine.py` | 四种模式、双队列、回调、关闭、资源后端切换 |
-| `tests/test_custom_resource.py` | 自定义 `Resource` + adapter、类型恢复 |
+| `tests/test_engine.py` | 四种模式、双队列、回调、关闭、purser 会话 |
+| `tests/test_queue_hardening.py` | 内存/共享内存队列的延迟 nack、心跳延期、超时回收、按 owner 回收、请求去重 |
+| `tests/test_reliability.py` | 会话 Cookie、robots.txt、统计导出、丢弃钩子与信号、SIGINT 优雅关闭、崩溃恢复、按域名并发上限 |
+| `tests/test_worker_supervisor.py` | 进程崩溃抛 `WorkerError`、按重启上限恢复 |
+| `tests/test_throttle.py` | 按域名延迟、自动退避与并发上限 |
+| `tests/test_custom_resource.py` | 自定义 `Resource` + adapter、跨模式类型恢复 |
+| `tests/test_streaming_seed.py` | 任务流式灌入与背压 |
+| `tests/test_commands.py` / `tests/test_cli.py` | 五个 CLI 命令、项目定位与 `-s` 覆盖 |
+| `tests/test_feed.py` / `tests/test_log.py` | 结果导出与日志配置 |
+| `tests/test_project.py` / `tests/test_spiderloader.py` | 配置查找与 spider 发现 |
 | `tests/helpers.py` | 可被子进程导入的 Spider 类 |
 
 ## 运行
 
+工作区约定用 purser 的虚拟环境（Python 3.10）执行测试，并清空环境里的默认 `addopts`：
+
 ```bash
 # 全量
-py -3.10 -m pytest
+../purser/.venv/Scripts/python.exe -m pytest -o addopts=""
 
 # 单文件 / 单用例
-py -3.10 -m pytest tests/test_engine.py -q
-py -3.10 -m pytest tests/test_engine.py::test_process_mode_runs_without_resources -q
+../purser/.venv/Scripts/python.exe -m pytest tests/test_engine.py -q -o addopts=""
+../purser/.venv/Scripts/python.exe -m pytest tests/test_engine.py::test_process_mode_uses_shared_memory_queue_and_aggregates_stats -q -o addopts=""
 
-# 只跑不依赖 purser 的部分
-py -3.10 -m pytest tests/test_settings.py tests/test_engine.py -q
+# 不依赖 purser 的队列与配置测试
+../purser/.venv/Scripts/python.exe -m pytest tests/test_settings.py tests/test_queue_hardening.py -q -o addopts=""
+
+# 可靠性与进程 supervisor 套件
+../purser/.venv/Scripts/python.exe -m pytest tests/test_reliability.py tests/test_worker_supervisor.py -q -o addopts=""
 ```
 
 `pyproject.toml` 已配置：
@@ -58,13 +71,11 @@ class ProcessItemSpider(MultiProcessSpider):
 ```
 
 ```python
-def test_process_mode_runs_without_resources():
-    engine = CrawlerEngine(ProcessItemSpider, _fast_settings(workers=2))
-    stats = engine.run()
+def test_process_mode_uses_shared_memory_queue_and_aggregates_stats():
+    stats = CrawlerEngine(ProcessItemSpider, _fast_settings(workers=2)).run()
 
-    assert engine.settings.purser_mode == "off"
-    assert engine.scheduler is None
     assert stats["task_received"] == ProcessItemSpider.count
+    assert stats["item_scraped"] == ProcessItemSpider.count
 ```
 
 ## 资源测试
@@ -85,16 +96,17 @@ class DeviceAdapter(ResourceAdapter):
     resource_class = DeviceResource
 ```
 
-## 网络与 Redis
+## 本地 HTTP 与可靠性测试
 
 - 需要真实 HTTP 的测试使用本地 `ThreadingHTTPServer`，不要访问公网；
-- Redis 队列测试使用 `fakeredis`（`dev` 依赖已包含）；
+- 可靠性套件用本地服务与短超时覆盖会话 Cookie、robots.txt、统计导出、`TASK_DROPPED` / `REQUEST_DROPPED`、SIGINT 优雅关闭与 worker 崩溃恢复，不依赖任何外部服务；
+- 队列与在途回收测试直接使用共享内存队列，通过 `bind_owner` / `requeue_owner` 验证按 owner 回收，通过 `heartbeat` 验证期限延长；
 - 测试结束关闭队列与引擎，避免后台线程/子进程残留。
 
 ## 静态检查
 
 ```bash
-py -3.10 -m ruff check .
+../purser/.venv/Scripts/python.exe -m ruff check .
 ```
 
 Ruff 配置：
@@ -120,12 +132,17 @@ mkdocs build --strict
 
 修改 runtime / engine 时至少验证：
 
-- [ ] 无资源 + `auto` 仍为 `off`；
+- [ ] 不实现 `start_resources` 或返回 `None`（`auto`）时不启动 purser；
+- [ ] 显式 `embedded` / `local` 却返回 `None` 会报 `ConfigError`；
 - [ ] `async` 模式并发与回调正常；
 - [ ] `thread` 模式每个 worker 独立 Spider，`start_requests` / `parse` 的 `self` 不是父实例；
 - [ ] `thread` 模式下跨线程入队的请求回调绑定到执行 worker；
 - [ ] `thread` 的类/路径组件按 worker 实例化，显式实例共享符合文档；
 - [ ] `process` 模式能导入 Spider、统计能汇总；
-- [ ] 声明资源但无池会报 `ConfigError`；
+- [ ] `purser_mode="off"` 时 `start_resources` 返回 purser 会报 `ConfigError`；
 - [ ] `embedded` + `thread/process` 会报 `ConfigError`；
-- [ ] `CloseSpider` 的 reason 能传到 `close_spider`。
+- [ ] `CloseSpider` 的 reason 能传到 `close_spider`；
+- [ ] 在途条目按 `INFLIGHT_TIMEOUT` 回收，owner 已死亡时由 `requeue_owner` 立即回收；
+- [ ] worker 崩溃后按 `worker_restart_limit` 重启，超过上限抛 `WorkerError`；
+- [ ] `SIGINT` / `SIGTERM` / `SIGBREAK` 触发优雅关闭，`close_spider` 的 reason 为 `"shutdown"` 且在途条目被 `nack`；
+- [ ] `on_task_dropped` / `on_request_dropped` 与 `TASK_DROPPED` / `REQUEST_DROPPED` 只触发一次。

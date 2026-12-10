@@ -5,7 +5,7 @@ import pprint
 import sys
 from collections.abc import Mapping, MutableMapping
 from logging.config import dictConfig
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .settings import Settings, coerce_log_level
 
@@ -76,7 +76,13 @@ class LogCounterHandler(logging.Handler):
         self.stats.inc(f"log_count/{record.levelname}")
 
 
-class SpiderLoggerAdapter(logging.LoggerAdapter):
+if TYPE_CHECKING:
+    _LoggerAdapterBase = logging.LoggerAdapter[logging.Logger]
+else:
+    _LoggerAdapterBase = logging.LoggerAdapter
+
+
+class SpiderLoggerAdapter(_LoggerAdapterBase):
     def process(
         self, msg: str, kwargs: MutableMapping[str, Any]
     ) -> tuple[str, MutableMapping[str, Any]]:

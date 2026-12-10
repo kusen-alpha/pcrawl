@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import pickle
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
@@ -19,29 +17,17 @@ from pcrawl import (
     ConfigError,
     CrawlerEngine,
     Item,
-    LeaseHandle,
-    ManagedPool,
     MemoryRequestQueue,
     MemoryTaskQueue,
     MultiThreadSpider,
-    PurserRuntime,
-    RedisRequestQueue,
-    RedisTaskQueue,
     Request,
     RequestFailure,
-    ResourceError,
-    ResourceInvalid,
-    ResourceOutcome,
     ResourceUnavailable,
     Response,
     Settings,
     Spider,
-    SpiderContext,
     Task,
-    WorkerSession,
 )
-from pcrawl.resources import ResourceBackend, ResourceManager
-from pcrawl.runtime import WorkerRuntime
 from tests.helpers import (
     AsyncCallbackSpider,
     AsyncSessionSpider,
@@ -83,16 +69,6 @@ class _AsyncPresetItemSpider(AsyncSpider):
 
 class _ProcessItemSpider(_ItemSpider):
     execution_mode = "process"
-
-
-class _RequestResourceSpider(AsyncSpider):
-    name = "request-resource-unavailable"
-
-    def start_tasks(self):
-        yield Task(payload={})
-
-    def start_requests(self, task, ctx):
-        yield Request("http://example.invalid/data", resources={"ghost": {}})
 
 
 def _fast_settings(**changes) -> Settings:
@@ -254,248 +230,81 @@ def test_process_mode_uses_shared_request_queue():
 
 
 def test_process_mode_with_local_scheduler_session_resources():
-    settings = _fast_settings(workers=2).replace(
-        purser_mode="local",
-        resource_wait_timeout=8,
-    )
-    stats = CrawlerEngine(ProcessSessionSpider, settings).run()
+    stats = CrawlerEngine(ProcessSessionSpider, _fast_settings(workers=2)).run()
     assert stats["task_received"] == ProcessSessionSpider.count
     assert stats["item_scraped"] == ProcessSessionSpider.count
 
 
 def test_embedded_purser_session_resources():
-    settings = _fast_settings(
-        workers=2,
-        purser_mode="embedded",
-        resource_wait_timeout=5,
-    )
-    stats = CrawlerEngine(AsyncSessionSpider, settings).run()
+    stats = CrawlerEngine(AsyncSessionSpider, _fast_settings(workers=2)).run()
     assert stats["item_scraped"] == AsyncSessionSpider.count
 
 
-def test_purser_runtime_uses_purser_native_pool_api():
-    async def scenario():
-        runtime = PurserRuntime(Settings(), "async")
-        pool = runtime.create_pool("account", "account", config={"max_slots": 1})
-        report = await pool.upsert(
-            [{"id": "a1", "username": "u1"}],
-            import_validate="on_import",
+def test_start_resources_receives_execution_mode_in_every_mode():
+    cases = [
+        (AutoInlineSessionSpider, "inline", {}),
+        (AutoSessionSpider, "async", {"workers": 2}),
+        (AutoThreadSessionSpider, "thread", {"workers": 2}),
+        (AutoProcessSessionSpider, "process", {"workers": 2}),
+    ]
+    for spider_cls, expected_mode, extra in cases:
+        AutoSessionSpider.seen_modes.clear()
+        stats = CrawlerEngine(spider_cls, _fast_settings(**extra)).run()
+
+        assert stats["item_scraped"] == AutoSessionSpider.count
+        assert AutoSessionSpider.seen_modes == [expected_mode]
+
+
+def test_purser_mode_off_forbids_a_returned_purser():
+    purser = pytest.importorskip("purser")
+
+    class ReturnsPurser(AsyncSpider):
+        async def start_resources(self, *, mode):
+            return purser.EmbeddedPurser()
+
+    with pytest.raises(ConfigError, match="purser_mode='off'"):
+        CrawlerEngine(ReturnsPurser, _fast_settings(purser_mode="off")).run()
+
+
+def test_purser_mode_embedded_requires_an_embedded_purser():
+    purser = pytest.importorskip("purser")
+
+    class ReturnsProcessPurser(AsyncSpider):
+        async def start_resources(self, *, mode):
+            return purser.ProcessPurser()
+
+    with pytest.raises(ConfigError, match="expects an EmbeddedPurser"):
+        CrawlerEngine(
+            ReturnsProcessPurser,
+            _fast_settings(purser_mode="embedded"),
+        ).run()
+
+
+def test_purser_mode_local_requires_a_process_purser():
+    purser = pytest.importorskip("purser")
+
+    class ReturnsEmbeddedPurser(AsyncSpider):
+        async def start_resources(self, *, mode):
+            return purser.EmbeddedPurser()
+
+    with pytest.raises(ConfigError, match="expects a ProcessPurser"):
+        CrawlerEngine(
+            ReturnsEmbeddedPurser,
+            _fast_settings(purser_mode="local"),
+        ).run()
+
+
+def test_purser_mode_embedded_requires_start_resources_to_return_a_purser():
+    with pytest.raises(ConfigError, match="requires start_resources"):
+        CrawlerEngine(AsyncSpider, _fast_settings(purser_mode="embedded")).run()
+
+
+def test_thread_mode_rejects_purser_mode_embedded():
+    with pytest.raises(ConfigError, match="cannot be shared across threads"):
+        CrawlerEngine(
+            AutoThreadSessionSpider,
+            _fast_settings(workers=2, purser_mode="embedded"),
         )
-        await runtime.start()
-        assert runtime.resolved_mode == "embedded"
-        assert type(pool).__name__ == "ResourcePool"
-        assert runtime.get_pool_names() == ["account"]
-        assert runtime.pools == {"account": pool}
-        assert runtime.get_pool("account") is pool
-        assert runtime.get_pool("missing", default=None) is None
-        assert runtime.ensure_pool("account", "account") is pool
-        with pytest.raises(TypeError):
-            runtime.get_pool("account", "account")
-        assert report.total == 1
-        await runtime.close()
-
-    asyncio.run(scenario())
-
-
-def test_purser_runtime_allows_late_adapter_registration():
-    async def scenario():
-        from dataclasses import dataclass
-
-        adapters = pytest.importorskip("purser.adapters.base")
-        purser_resources = pytest.importorskip("purser.core.resource")
-
-        @dataclass(slots=True)
-        class LateResource(purser_resources.Resource):
-            kind: str = "late"
-
-        class LateAdapter(adapters.ResourceAdapter):
-            resource_class = LateResource
-
-        runtime = PurserRuntime(Settings(), "async")
-        runtime.create_pool("account", "account", config={"max_slots": 1})
-        adapter = LateAdapter()
-        runtime.register_adapter(adapter)
-        assert adapter in runtime.adapters
-        await runtime.close()
-
-    asyncio.run(scenario())
-
-
-def test_lease_handle_exposes_purser_lease_fields():
-    async def scenario():
-        runtime = PurserRuntime(Settings(), "async")
-        pool = runtime.create_pool("account", "account", config={"max_slots": 1})
-        await pool.upsert(
-            [{"id": "a1", "username": "u1"}],
-            import_validate="on_import",
-        )
-        await runtime.start()
-        handle = await runtime.backend.acquire(
-            "account",
-            request={"consumer": "test", "priority": 2, "trace_id": "t1"},
-        )
-        try:
-            assert handle.consumer == "test"
-            assert handle.slots >= 1
-            assert handle.started_at > 0
-            assert handle.expires_at > handle.started_at
-            assert handle.heartbeat_at > 0
-            assert handle.priority == 2
-            assert handle.trace_id == "t1"
-            assert handle.target is None
-            assert handle.expired() is False
-        finally:
-            await handle.release()
-            await runtime.close()
-
-    asyncio.run(scenario())
-
-
-def test_session_lease_scope_releases_early():
-    async def scenario():
-        runtime = PurserRuntime(Settings(), "async")
-        pool = runtime.create_pool("account", "account", config={"max_slots": 1})
-        await pool.upsert(
-            [{"id": "a1", "username": "u1"}],
-            import_validate="on_import",
-        )
-        await runtime.start()
-        session = WorkerSession(
-            manager=ResourceManager(runtime.backend, runtime.settings),
-            worker_id="w1",
-        )
-        try:
-            async with session.lease("account") as handle:
-                assert "account" in session
-                assert handle.released is False
-            assert "account" not in session
-            assert handle.released is True
-        finally:
-            await runtime.close()
-
-    asyncio.run(scenario())
-
-
-def test_local_remote_pool_normalizes_purser_views():
-    async def scenario():
-        from pcrawl.resources import RemotePool
-
-        runtime = PurserRuntime(Settings(purser_mode="local"), "thread")
-        try:
-            pool = runtime.create_pool(
-                "account", "account", config={"max_slots": 1}
-            )
-            assert isinstance(pool, RemotePool)
-            assert pool.kind == "account"
-            assert pool.profile is None
-
-            report = await pool.upsert(
-                [{"id": "a1", "username": "u1"}],
-                import_validate="on_import",
-            )
-            assert type(report).__name__ == "ImportReport"
-
-            resource = await pool.get("a1")
-            assert resource.id == "a1"
-            assert resource.kind == "account"
-            assert (await pool.require("a1")).id == "a1"
-            rows = await pool.query(limit=10)
-            assert [row.id for row in rows] == ["a1"]
-            described = await pool.describe(resource)
-            assert described["id"] == "a1"
-
-            handle = await runtime.backend.acquire(
-                "account", request={"consumer": "test"}
-            )
-            try:
-                leases = await pool.leases()
-                assert [lease.token for lease in leases] == [handle.token]
-                assert leases[0].resource.id == "a1"
-            finally:
-                await handle.release()
-
-            worker_pool = runtime.backend.pool("account")
-            assert worker_pool.kind == "account"
-            assert worker_pool.profile is None
-
-            with pytest.raises(ConfigError, match="session.acquire"):
-                await pool.acquire()
-            with pytest.raises(ConfigError, match="Request.resources"):
-                async with pool.lease("account"):
-                    pass
-        finally:
-            await runtime.close()
-
-    asyncio.run(scenario())
-
-
-def test_local_backend_renew_reports_used_and_enforces_limit():
-    async def scenario():
-        runtime = PurserRuntime(Settings(purser_mode="local"), "thread")
-        try:
-            pool = runtime.create_pool(
-                "account", "account", config={"max_slots": 1}
-            )
-            await pool.upsert(
-                [{"id": "a1", "username": "u1"}],
-                import_validate="on_import",
-            )
-            handle = await runtime.backend.acquire(
-                "account", request={"consumer": "c", "use_limit": 2}
-            )
-            handle.mark_used()
-            assert await handle.renew() is True
-            rows = await pool.leases()
-            assert rows[0].used == 1
-
-            handle.mark_used()
-            assert await handle.renew() is False
-            assert await handle.release() is True
-        finally:
-            await runtime.close()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize(
-    "spider_cls,extra,expected_mode",
-    [
-        (AutoInlineSessionSpider, {}, "embedded"),
-        (AutoSessionSpider, {"workers": 2}, "embedded"),
-        (AutoThreadSessionSpider, {"workers": 2}, "local"),
-        (AutoProcessSessionSpider, {"workers": 2}, "local"),
-    ],
-)
-def test_start_resources_auto_selects_backend_per_mode(
-    spider_cls,
-    extra,
-    expected_mode,
-):
-    AutoSessionSpider.seen_modes.clear()
-    engine = CrawlerEngine(spider_cls, _fast_settings(**extra))
-    stats = engine.run()
-
-    assert stats["task_received"] == AutoSessionSpider.count
-    assert stats["item_scraped"] == AutoSessionSpider.count
-    assert engine.settings.purser_mode == expected_mode
-    assert AutoSessionSpider.seen_modes == [engine.mode]
-
-
-def test_auto_purser_mode_is_off_without_pools():
-    engine = CrawlerEngine(AsyncSpider, _fast_settings())
-    engine.run()
-    assert engine.settings.purser_mode == "off"
-
-
-def test_process_mode_runs_without_resources():
-    engine = CrawlerEngine(_ProcessItemSpider, _fast_settings(workers=2))
-    stats = engine.run()
-
-    assert engine.settings.purser_mode == "off"
-    assert engine.purser_runtime is None
-    assert stats["task_received"] == _ProcessItemSpider.count
-    assert stats["task_succeeded"] == _ProcessItemSpider.count
-    assert stats["item_scraped"] == _ProcessItemSpider.count
 
 
 def test_legacy_resources_class_attribute_is_rejected():
@@ -504,376 +313,6 @@ def test_legacy_resources_class_attribute_is_rejected():
 
     with pytest.raises(ConfigError, match="start_resources"):
         CrawlerEngine(DeclaredOnlySpider, _fast_settings()).run()
-
-
-class _FakeResource:
-    def __init__(self, tags=("t1",)):
-        self.tags = frozenset(tags)
-
-
-class _FakeLease:
-    def __init__(self, token: str, resource_id: str, payload: dict):
-        self.token = token
-        self.resource_id = resource_id
-        self.payload = payload
-        self.resource = _FakeResource()
-        self.used = 0
-        self.outcome = None
-
-
-class _FakeBackend(ResourceBackend):
-    def __init__(self):
-        self.acquired: list[str] = []
-        self.released: list[tuple[str, str, int]] = []
-        self.renewed = 0
-
-    async def acquire(self, pool, *, request):
-        self.acquired.append(pool)
-        raw = _FakeLease(f"tok-{pool}", f"rid-{pool}", {"username": pool})
-        return LeaseHandle(
-            name=pool,
-            pool=pool,
-            raw=raw,
-            backend=self,
-            use_limit=request.get("use_limit"),
-        )
-
-    async def release(self, handle, *, outcome, used):
-        self.released.append((handle.pool, outcome.value, used))
-        return True
-
-    async def renew(self, handle):
-        self.renewed += 1
-        return True
-
-
-class _LostLeaseBackend(_FakeBackend):
-    async def renew(self, handle):
-        self.renewed += 1
-        return False
-
-
-class _FakePoolView:
-    def __init__(self, name="account"):
-        self.name = name
-        self.kind = "account"
-        self.profile = None
-        self.stats_calls = 0
-        self.banned: list[str] = []
-        self.release_consumers: list[str] = []
-
-    async def stats(self):
-        self.stats_calls += 1
-        return {"total": 1}
-
-    async def ban(self, resource_id, **kwargs):
-        self.banned.append(resource_id)
-        return True
-
-    async def release_consumer(self, consumer, **kwargs):
-        self.release_consumers.append(consumer)
-        return True
-
-
-class _PoolBackend(_FakeBackend):
-    def __init__(self):
-        super().__init__()
-        self.view = _FakePoolView()
-
-    def pool(self, name):
-        if name != self.view.name:
-            raise ResourceUnavailable(f"unknown pool {name!r}")
-        return self.view
-
-
-def _managed_pool(backend=None, request_leases=None):
-    backend = backend or _FakeBackend()
-    manager = ResourceManager(backend, Settings())
-    session = WorkerSession(manager=manager, worker_id="w1")
-    pool = ManagedPool(
-        _FakePoolView(),
-        session=session,
-        name="account",
-        request_leases={} if request_leases is None else request_leases,
-    )
-    return backend, session, pool
-
-
-def test_session_marks_usage_and_releases_outcome():
-    async def scenario():
-        backend = _FakeBackend()
-        manager = ResourceManager(backend, Settings())
-        session = WorkerSession(manager=manager, worker_id="w1")
-        handle = await session.acquire("account", {"use_limit": 2})
-        assert handle.payload["username"] == "account"
-        assert handle.tags == frozenset({"t1"})
-        handle.mark_used()
-        handle.mark_used()
-        with pytest.raises(ResourceInvalid):
-            handle.mark_used(1)
-        session.invalidate(ResourceOutcome.BANNED)
-        await session.release_all()
-        assert backend.released == [("account", "banned", 3)]
-
-    asyncio.run(scenario())
-
-
-def test_session_heartbeat_renews_session_leases():
-    async def scenario():
-        backend = _FakeBackend()
-        manager = ResourceManager(backend, Settings())
-        session = WorkerSession(manager=manager, worker_id="w1")
-        await session.acquire("account")
-        session.start_heartbeat(0.01)
-        await asyncio.sleep(0.05)
-        await session.release_all()
-        assert backend.renewed >= 1
-
-    asyncio.run(scenario())
-
-
-def test_session_heartbeat_marks_lost_lease():
-    async def scenario():
-        backend = _LostLeaseBackend()
-        manager = ResourceManager(backend, Settings())
-        session = WorkerSession(manager=manager, worker_id="w1")
-        await session.acquire("account")
-        session.start_heartbeat(0.01)
-        await asyncio.sleep(0.05)
-        assert session.lease_lost is True
-        assert isinstance(session.heartbeat_error, ResourceError)
-        await session.release_all()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize(
-    "mark,expected",
-    [
-        ("invalidated", "session_invalidated:banned"),
-        ("lost", "lease_lost"),
-    ],
-)
-def test_run_session_recycles_when_session_is_unusable(mark, expected):
-    async def scenario():
-        manager = ResourceManager(_FakeBackend(), Settings())
-        runtime = WorkerRuntime(
-            spider=Spider(),
-            settings=Settings(),
-            task_queue=MemoryTaskQueue(),
-            request_queue=MemoryRequestQueue(),
-            resources=manager,
-            worker_id="w1",
-        )
-        session = WorkerSession(manager=manager, worker_id="w1")
-        if mark == "invalidated":
-            runtime._context(session).invalidate(ResourceOutcome.BANNED)
-        else:
-            session.lease_lost = True
-        await runtime._run_session(session)
-        assert runtime._session_close_reason == expected
-
-    asyncio.run(scenario())
-
-
-def test_request_resource_unavailable_is_retried_not_fatal():
-    stats = CrawlerEngine(
-        _RequestResourceSpider,
-        _fast_settings(request_max_retries=1),
-    ).run()
-
-    assert stats["task_succeeded"] == 1
-    assert stats["request_received"] == 2
-    assert stats["request_resource_retried"] == 1
-    assert stats["request_dropped"] == 1
-
-
-def test_managed_pool_acquire_registers_session_lease():
-    async def scenario():
-        backend, session, pool = _managed_pool()
-        first = await pool.acquire()
-        second = await pool.acquire()
-        assert first is second is session.leases["account"]
-        assert backend.acquired == ["account"]
-        await session.release_all()
-        assert first.released is True
-
-    asyncio.run(scenario())
-
-
-def test_managed_pool_release_is_idempotent_and_reports_used():
-    async def scenario():
-        backend, session, pool = _managed_pool()
-        handle = await pool.acquire()
-        handle.mark_used()
-        assert await pool.release(outcome=ResourceOutcome.BANNED) is True
-        assert backend.released == [("account", "banned", 1)]
-        assert await pool.release() is True
-        assert backend.released == [("account", "banned", 1)]
-
-    asyncio.run(scenario())
-
-
-def test_managed_pool_release_rejects_invalid_handles():
-    async def scenario():
-        backend, session, pool = _managed_pool()
-        await pool.acquire()
-        with pytest.raises(ConfigError, match="used must be >= 0"):
-            await pool.release(used=-1)
-
-        foreign = LeaseHandle(
-            name="account",
-            pool="account",
-            raw=_FakeLease("foreign", "rid", {}),
-            backend=backend,
-        )
-        with pytest.raises(ConfigError, match="not held by pcrawl"):
-            await pool.release(foreign)
-
-        other_pool = LeaseHandle(
-            name="other",
-            pool="other",
-            raw=_FakeLease("other", "rid", {}),
-            backend=backend,
-        )
-        with pytest.raises(ConfigError, match="belongs to pool"):
-            await pool.release(other_pool)
-
-    asyncio.run(scenario())
-
-
-def test_managed_pool_renew_requires_a_live_lease():
-    async def scenario():
-        backend, session, pool = _managed_pool()
-        assert await pool.renew() is False
-        handle = await pool.acquire()
-        assert await pool.renew() is True
-        assert backend.renewed == 1
-        await pool.release()
-        assert await pool.renew(handle) is False
-
-    asyncio.run(scenario())
-
-
-def test_managed_pool_lease_scope_and_existing_lease():
-    async def scenario():
-        backend, session, pool = _managed_pool()
-        async with pool.lease() as handle:
-            assert session.leases["account"] is handle
-        assert handle.released is True
-        held = await pool.acquire()
-        async with pool.lease() as nested:
-            assert nested is held
-        assert held.released is False
-
-    asyncio.run(scenario())
-
-
-def test_managed_pool_prefers_request_lease_and_allows_manual_release():
-    async def scenario():
-        backend = _FakeBackend()
-        manager = ResourceManager(backend, Settings())
-        session = WorkerSession(manager=manager, worker_id="w1")
-        request_leases = {}
-        pool = ManagedPool(
-            _FakePoolView(),
-            session=session,
-            name="account",
-            request_leases=request_leases,
-        )
-        request_handle = await manager.acquire("account", consumer="w1:req")
-        request_leases["account"] = request_handle
-
-        assert await pool.acquire() is request_handle
-        assert "account" not in session.leases
-
-        async with pool.lease() as handle:
-            assert handle is request_handle
-        assert request_handle.released is False
-
-        assert (
-            await pool.release(lease=request_handle, outcome=ResourceOutcome.BANNED)
-            is True
-        )
-        assert request_handle.released is True
-        assert "account" not in request_leases
-        assert backend.released == [("account", "banned", 0)]
-        assert await pool.release() is True
-
-    asyncio.run(scenario())
-
-
-def test_managed_pool_forwards_management_and_blocks_bypasses():
-    async def scenario():
-        backend, session, pool = _managed_pool()
-        assert pool.kind == "account"
-        assert pool.profile is None
-        assert pool.raw.name == "account"
-        assert await pool.stats() == {"total": 1}
-        assert await pool.ban("r1") is True
-        assert pool.raw.banned == ["r1"]
-        with pytest.raises(AttributeError):
-            pool.not_a_method
-
-        for method in ("acquire_many", "acquire_bundle", "release_bundle"):
-            with pytest.raises(ConfigError, match=method):
-                await getattr(pool, method)()
-
-        own = f"{session.worker_id}:{session.id}"
-        with pytest.raises(ConfigError, match="pcrawl-owned"):
-            await pool.release_consumer(own)
-        assert await pool.release_consumer("other") is True
-        assert pool.raw.release_consumers == ["other"]
-
-        with pytest.raises(ConfigError, match="cannot be pickled"):
-            pickle.dumps(pool)
-
-    asyncio.run(scenario())
-
-
-def test_spider_context_get_pool_returns_cached_managed_pool():
-    backend = _PoolBackend()
-    manager = ResourceManager(backend, Settings())
-    session = WorkerSession(manager=manager, worker_id="w1")
-    ctx = SpiderContext(
-        spider=None,
-        settings=Settings(),
-        session=session,
-        resources=manager,
-        stats=None,
-        signals=None,
-        worker_id="w1",
-        runtime=None,
-        downloader=None,
-    )
-
-    pool = ctx.get_pool("account")
-    assert isinstance(pool, ManagedPool)
-    assert pool is ctx.get_pool("account")
-    assert pool.raw is backend.view
-    with pytest.raises(ResourceUnavailable, match="unknown"):
-        ctx.get_pool("missing")
-
-
-def test_session_reacquires_externally_released_lease():
-    async def scenario():
-        backend = _FakeBackend()
-        manager = ResourceManager(backend, Settings())
-        session = WorkerSession(manager=manager, worker_id="w1")
-        first = await session.acquire("account")
-        await first.release()
-        second = await session.acquire("account")
-        assert second is not first
-        assert second.released is False
-        assert backend.acquired == ["account", "account"]
-
-        await first.release()
-        async with session.lease("account") as scoped:
-            assert scoped is second
-        assert scoped.released is False
-        await session.release_all()
-
-    asyncio.run(scenario())
 
 
 def test_memory_queue_route_filter_and_fifo():
@@ -947,160 +386,19 @@ def test_request_serialization_preserves_bytes_and_callable_name():
         method="POST",
         body=b"\x00\xff",
         callback=spider.parse,
-        resources={"proxy": {"pool": "proxy"}},
         parent_task_id="task-1",
     )
     restored = Request.from_dict(request.to_dict())
     assert restored.body == b"\x00\xff"
     assert restored.callback == "parse"
-    assert restored.resources == {"proxy": {"pool": "proxy"}}
     assert restored.parent_task_id == "task-1"
     assert restored.id == request.id
 
-    legacy = request.to_dict()
-    legacy["resource_specs"] = legacy.pop("resources")
-    assert Request.from_dict(legacy).resources == request.resources
 
-
-def test_request_level_resource_lease_round_trip():
-    purser = pytest.importorskip("purser")
-    seen: list[str] = []
-
-    with _Server() as server:
-        class RequestResourceSpider(Spider):
-            name = "request-resource"
-
-            async def start_resources(self, purser_runtime):
-                account = purser_runtime.create_pool(
-                    "account", "account", config={"max_slots": 1}
-                )
-                await account.upsert(
-                    [{"id": "a1", "username": "u1"}],
-                    import_validate="on_import",
-                )
-
-            def start_requests(self):
-                yield Request(
-                    server.base_url + "/",
-                    resources={"account": purser.AcquireRequest(use_limit=3)},
-                )
-
-            def parse(self, response):
-                snapshot = response.meta["pcrawl_resources"]["account"]
-                seen.append(snapshot["payload"]["username"])
-                yield Item(account=snapshot["payload"]["username"])
-
-        stats = CrawlerEngine(RequestResourceSpider, _fast_settings()).run()
-
-    assert seen == ["u1"]
-    assert stats["item_scraped"] == 1
-
-
-def test_request_serializes_purser_acquire_request():
-    purser = pytest.importorskip("purser")
-    request = Request(
-        "http://example.com/",
-        resources={
-            "proxy": purser.AcquireRequest(tags={"b", "a"}, use_limit=2),
-        },
-    )
-    data = request.to_dict()
-
-    assert data["resources"]["proxy"]["tags"] == ["a", "b"]
-    assert data["resources"]["proxy"]["use_limit"] == 2
-    json.dumps(data)
-    restored = Request.from_dict(data)
-    assert restored.resources["proxy"]["use_limit"] == 2
-
-
-def test_explicit_lease_outcome_survives_release_call():
-    from types import SimpleNamespace
-
-    class RecordingBackend(ResourceBackend):
-        def __init__(self) -> None:
-            self.released = None
-
-        async def release(self, handle, *, outcome, used):
-            self.released = (outcome, used)
-            return True
-
-    backend = RecordingBackend()
-    handle = LeaseHandle(
-        name="proxy",
-        pool="proxy",
-        raw=SimpleNamespace(token="t", resource_id="r", payload={}, resource=None),
-        backend=backend,
-    )
-    handle.set_outcome(ResourceOutcome.BANNED)
-    asyncio.run(handle.release(outcome=ResourceOutcome.OK))
-
-    assert backend.released == (ResourceOutcome.BANNED, 0)
-
-
-def test_redis_queue_visibility_timeout_requeues_crashed_task(monkeypatch):
-    pytest.importorskip("fakeredis")
-    import redis.asyncio as redis_async
-    from fakeredis.aioredis import FakeRedis
-
-    fake = FakeRedis(decode_responses=True)
-    monkeypatch.setattr(
-        redis_async.Redis,
-        "from_url",
-        classmethod(lambda cls, url, decode_responses=True: fake),
-    )
-
-    async def scenario():
-        settings = Settings(
-            queue_backend="redis",
-            visibility_timeout=0.01,
-            claim_poll_interval=0.001,
-        )
-        queue = RedisTaskQueue(settings)
-        await queue.put(Task(route="a", payload={"n": 1}))
-        first = await queue.claim(timeout=0.05)
-        assert first is not None
-        await asyncio.sleep(0.03)
-        second = await queue.claim(timeout=0.05)
-        assert second is not None and second.id == first.id
-        await queue.ack(second)
-        assert await queue.size() == 0
-        await queue.close()
-
-    asyncio.run(scenario())
-
-
-def test_redis_request_queue_visibility_and_dedup(monkeypatch):
-    pytest.importorskip("fakeredis")
-    import redis.asyncio as redis_async
-    from fakeredis.aioredis import FakeRedis
-
-    fake = FakeRedis(decode_responses=True)
-    monkeypatch.setattr(
-        redis_async.Redis,
-        "from_url",
-        classmethod(lambda cls, url, decode_responses=True: fake),
-    )
-
-    async def scenario():
-        settings = Settings(
-            queue_backend="redis",
-            visibility_timeout=0.01,
-            claim_poll_interval=0.001,
-        )
-        queue = RedisRequestQueue(settings)
-        request = Request("http://example.com/")
-        assert await queue.put(request) is True
-        assert await queue.put(Request("http://example.com/")) is False
-        first = await queue.claim(timeout=0.05)
-        assert first is not None
-        await asyncio.sleep(0.03)
-        second = await queue.claim(timeout=0.05)
-        assert second is not None and second.id == first.id
-        await queue.ack(second)
-        assert await queue.size() == 0
-        await queue.close()
-
-    asyncio.run(scenario())
+def test_request_has_no_resource_payload():
+    request = Request("http://example.com/")
+    assert not hasattr(request, "resources")
+    assert "resources" not in request.to_dict()
 
 
 class _Server:
@@ -1875,3 +1173,171 @@ def test_dropped_request_logs_warning(caplog):
         "Dropped" in record.getMessage() and "HTTP 500" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_close_spider_runs_before_resources_are_closed():
+    order = []
+
+    class OrderSpider(Spider):
+        name = "close-order"
+
+        def close_spider(self, reason):
+            order.append("close_spider")
+
+    engine = CrawlerEngine(OrderSpider, _fast_settings())
+    original = engine._close_resources
+
+    async def wrapped():
+        order.append("close_resources")
+        await original()
+
+    engine._close_resources = wrapped
+    engine.run()
+
+    assert order == ["close_spider", "close_resources"]
+
+
+def test_resource_exhaustion_with_pending_work_fails_loudly():
+    purser = pytest.importorskip("purser")
+
+    class StarvedSpider(AsyncSpider):
+        name = "starved"
+        count = 3
+
+        async def start_resources(self, *, mode):
+            return purser.EmbeddedPurser()
+
+        def start_tasks(self):
+            for index in range(self.count):
+                yield Task(payload={"index": index})
+
+        async def open_session(self, ctx):
+            raise purser.PoolEmpty("no accounts available")
+
+        def start_requests(self, task, ctx):
+            yield Item(index=task.payload["index"])
+
+    engine = CrawlerEngine(StarvedSpider, _fast_settings(resource_retries=1))
+    with pytest.raises(ResourceUnavailable, match="still queued"):
+        engine.run()
+
+
+class _OfflineDownloader:
+    def __init__(self) -> None:
+        self.cookies = None
+
+    async def fetch(self, request):
+        return Response(
+            url=request.url,
+            status=200,
+            headers={},
+            body=b"<html></html>",
+            request=request,
+        )
+
+    async def close(self) -> None:
+        return None
+
+
+class _FanoutSpider(AsyncSpider):
+    name = "fanout"
+    max_nodes = 60
+
+    def start_requests(self):
+        yield Request("http://example.test/0")
+
+    async def parse(self, response, ctx):
+        index = int(response.url.rsplit("/", 1)[1])
+        for child in (2 * index + 1, 2 * index + 2):
+            if child < self.max_nodes:
+                yield Request(f"http://example.test/{child}")
+        yield Item(index=index)
+
+
+class _ScriptQueue:
+    def __init__(self, depths, claims) -> None:
+        self._depths = iter(depths)
+        self._claims = iter(claims)
+        self.sleeps = 0
+
+    async def ready_size(self) -> int:
+        return next(self._depths)
+
+    async def claimed_count(self) -> int:
+        return next(self._claims)
+
+
+def _valve_stub(queue, *, workers=2, watermark=4):
+    from types import SimpleNamespace
+
+    from pcrawl.runtime import WorkerRuntime
+
+    settings = SimpleNamespace(
+        request_high_watermark=watermark,
+        workers=workers,
+        claim_poll_interval=0.001,
+    )
+    stub = SimpleNamespace(settings=settings, request_queue=queue)
+
+    async def count_sleeps() -> None:
+        original = asyncio.sleep
+
+        async def counting_sleep(delay):
+            queue.sleeps += 1
+            await original(delay)
+
+        asyncio.sleep = counting_sleep
+        try:
+            await WorkerRuntime._await_request_room(stub)
+        finally:
+            asyncio.sleep = original
+
+    asyncio.run(count_sleeps())
+    return queue.sleeps
+
+
+def test_watermark_valve_waits_while_claims_advance():
+    queue = _ScriptQueue(depths=[4, 4], claims=[0, 5, 5, 5])
+    assert _valve_stub(queue) == 2
+
+
+def test_watermark_valve_resumes_when_no_claim_progresses():
+    queue = _ScriptQueue(depths=[4], claims=[7, 7])
+    assert _valve_stub(queue) == 1
+
+
+def test_watermark_valve_skips_below_watermark_and_with_one_worker():
+    assert _valve_stub(_ScriptQueue(depths=[2], claims=[])) == 0
+    assert _valve_stub(_ScriptQueue(depths=[9], claims=[]), workers=1) == 0
+
+
+def test_request_high_watermark_keeps_fanout_crawl_live():
+    stats = CrawlerEngine(
+        _FanoutSpider,
+        _fast_settings(
+            workers=2,
+            request_high_watermark=4,
+            downloader=_OfflineDownloader(),
+        ),
+    ).run()
+
+    assert stats["item_scraped"] == _FanoutSpider.max_nodes
+
+
+def test_request_high_watermark_never_stalls_when_nothing_drains():
+    class _FrozenCounterQueue(MemoryRequestQueue):
+        async def claimed_count(self) -> int:
+            return 0
+
+    queue = _FrozenCounterQueue(poll_interval=0.001)
+    stats = CrawlerEngine(
+        _FanoutSpider,
+        _fast_settings(
+            workers=2,
+            request_high_watermark=1,
+            downloader=_OfflineDownloader(),
+        ),
+        request_queue=queue,
+    ).run()
+
+    assert stats["item_scraped"] == _FanoutSpider.max_nodes

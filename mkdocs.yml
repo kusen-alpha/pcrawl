@@ -107,6 +107,7 @@ nav:
       - 配置分层: guides/configuration.md
       - 信号与统计: guides/observability.md
       - 关闭、重试与运维: guides/operations.md
+      - 从 Scrapy 迁移: guides/migration.md
   - 参考:
       - 概览: reference/index.md
       - Spider 钩子: reference/spider.md
@@ -118,6 +119,7 @@ nav:
       - 概览: design/index.md
       - 整体架构: design/architecture.md
       - 资源后端: design/resource-backends.md
+      - purser 原生集成: design/purser-native-integration.md
   - 贡献:
       - 概览: contributing/index.md
       - 测试与工程规范: contributing/testing.md

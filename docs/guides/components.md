@@ -60,15 +60,16 @@ settings = Settings(
 
 ### 类型标注
 
-`pcrawl` 导出三个 `runtime_checkable` Protocol，可用于标注或 `isinstance` 检查：
+`pcrawl` 导出四个 `runtime_checkable` Protocol，可用于标注或 `isinstance` 检查：
 
-| Protocol | 必需成员 |
-| --- | --- |
-| `DownloaderMiddleware` | `process_request`、`process_response` |
-| `SpiderMiddleware` | `process_task`、`process_item` |
-| `ItemPipeline` | `process_item` |
+| Protocol | 必需成员 | 声明设置项 |
+| --- | --- | --- |
+| `DownloaderMiddleware` | `process_request`、`process_response` | `downloader_middlewares` |
+| `SpiderMiddleware` | `process_task`、`process_item` | `spider_middlewares` |
+| `ItemPipeline` | `process_item` | `item_pipelines` |
+| `StatsExporter` | `export(stats)` | `stats_exporters` |
 
-Protocol 只约束最小签名；`open` / `close` / `process_exception` / `make` 等钩子仍是可选的，运行时按存在性调用。实现类需要真正定义表中成员才能通过 `isinstance` 检查，空类不算。
+Protocol 只约束最小签名；`open` / `close` / `process_exception` / `make` / `from_settings` 等钩子仍是可选的，运行时按存在性调用。实现类需要真正定义表中成员才能通过 `isinstance` 检查，空类不算。`StatsExporter` 由引擎按 `STATS_INTERVAL` 周期调用，签名与导出时机见 [Python API 的 StatsExporter 一节](../reference/api.md#statsexporter)。
 
 ## 下载器中间件
 
@@ -84,9 +85,9 @@ class HeaderMiddleware:
         """worker 启动时调用，可省略。"""
 
     async def process_request(self, request: Request, spider, ctx):
-        snapshot = request.meta.get("pcrawl_resources", {}).get("account")
-        if snapshot:
-            request.headers["X-Account-Id"] = snapshot["resource_id"]
+        account = ctx.user.get("account")
+        if account:
+            request.headers["X-Account-Id"] = account["id"]
         return None
 
     async def process_response(self, request, response: Response, spider, ctx):
@@ -113,12 +114,11 @@ class HeaderMiddleware:
 
 钩子签名支持带或不带 `ctx`，同步/异步均可。
 
-`request.meta["pcrawl_resources"]` 里是 JSON 安全快照（`resource_id` / `payload` / `tags`），可随请求复制和入队；需要操作 live 资源实体或调整 outcome 时，用 `ctx.get_lease(name)` 取 `LeaseHandle`。
+资源不是请求级数据：租约与本地状态放在 `ctx.session.leases` / `ctx.session.user`，请求本身只带自己的字段。中间件签名带 `ctx` 时可直接用 `ctx.purser.pool(name)` 或读取 `ctx.session`；不要把资源实体塞进 `request.meta`，入队序列化无法保留它。
 
-!!! warning "默认下载器不识别代理字段"
-    `HttpDownloader` 只读取 `Request.url/method/headers/body` 和 `meta["timeout"]`，
-    不会自动应用 `request.meta["proxy"]` 或 `proxies`。代理场景需要在中间件里改写请求头，
-    或自行替换/扩展下载器；浏览器自动化请放在 `open_session` 里完成。
+cookie 同样是会话级状态：下载器在发起请求前把 `ctx.session.cookies` 合并进 `Cookie` 头，并把响应的 `Set-Cookie` 写回同一个 jar，中间件无需重复处理。`response.cookies` 是本次响应的原始 `Set-Cookie` 头字符串元组，适合在 `process_response` 里做登录态/风控判定；它不包含会话此前累积的 cookie，需要累积值请读 `ctx.session.cookies`。
+
+代理：`HttpDownloader` 识别 `Request.meta["proxy"]`，按代理地址复用独立的 httpx client，请求结束不会销毁连接池；`meta["timeout"]` 覆盖下载超时。整体替换下载器用 `DOWNLOADER` 设置（实例、类或工厂，需提供 `fetch(request)` / `close()` 与可写 `cookies`），浏览器自动化请放在 `open_session` 里完成。传入实例时所有 worker 共享同一个对象；下载器带会话级状态（如 cookie jar），多 worker 场景应传类或工厂，让每个 worker 得到独立实例。
 
 ## Spider 中间件
 
@@ -193,3 +193,5 @@ class JsonlPipeline:
 | 落库、写文件、去重、格式转换 | Item Pipeline |
 | 会话级登录、浏览器上下文 | `open_session` / `close_session` |
 | 任务级失败记录 | `Spider.on_task_error` |
+| 丢弃的 task / 请求做死信或告警 | `Spider.on_task_dropped` / `Spider.on_request_dropped` |
+| 定期把统计数据推到外部系统 | `StatsExporter`（`stats_exporters`） |

@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from pcrawl import AsyncSpider, CrawlerEngine, Item, Request, Settings, Task
-from pcrawl.downloader import DomainThrottle
+from pcrawl.throttle import InLoopThrottle, _Token
 
 
 def _fast_settings(**extra) -> Settings:
@@ -23,7 +23,7 @@ def _fast_settings(**extra) -> Settings:
 
 def test_domain_throttle_applies_download_delay():
     async def scenario():
-        throttle = DomainThrottle(Settings(download_delay=0.05))
+        throttle = InLoopThrottle(Settings(download_delay=0.05))
         started = time.monotonic()
         async with throttle.slot("example.com"):
             pass
@@ -35,22 +35,26 @@ def test_domain_throttle_applies_download_delay():
 
 
 def test_domain_throttle_autothrottle_backs_off_and_recovers():
-    throttle = DomainThrottle(
-        Settings(
-            autothrottle_enabled=True,
-            autothrottle_start_delay=0.01,
-            autothrottle_max_delay=0.1,
+    async def scenario():
+        throttle = InLoopThrottle(
+            Settings(
+                autothrottle_enabled=True,
+                autothrottle_start_delay=0.01,
+                autothrottle_max_delay=0.1,
+            )
         )
-    )
-    state = throttle._state("example.com")
-    assert state.delay == 0.01
+        state = throttle._state("example.com")
+        token = _Token("example.com", state)
+        assert state.delay == 0.01
 
-    throttle.record(state, 500)
-    assert state.delay == 0.02
-    throttle.record(state, 503)
-    assert state.delay == 0.04
-    throttle.record(state, 200)
-    assert state.delay == pytest.approx(0.036)
+        await throttle.record(token, 500)
+        assert state.delay == 0.02
+        await throttle.record(token, 503)
+        assert state.delay == 0.04
+        await throttle.record(token, 200)
+        assert state.delay == pytest.approx(0.036)
+
+    asyncio.run(scenario())
 
 
 class _ConcurrencyServer:

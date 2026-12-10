@@ -40,7 +40,8 @@ class FeedPipeline:
         if not root:
             return
         path = Path(root) / f"feed-{os.getpid()}-{id(self)}.jsonl"
-        self._handle = open(
+        # Streaming handle stays open for the spider's lifetime; close_spider owns it.
+        self._handle = open(  # noqa: SIM115
             path,
             "a",
             encoding=self.settings.feed_encoding,

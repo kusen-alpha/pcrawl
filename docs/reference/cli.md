@@ -78,9 +78,7 @@ class MyspiderSpider(Spider):
 | --- | --- |
 | `NAME` | 位置参数，`SPIDER_MODULES` 中注册的 spider 名 |
 | `--workers N` | 各模式的 runtime 数（协程/线程/进程） |
-| `--queue {memory,redis}` | 队列后端 |
-| `--redis-url URL` | Redis 地址 |
-| `--purser {auto,off,embedded,local}` | 资源后端 |
+| `--purser {auto,off,embedded,local}` | `purser_mode` 校验策略 |
 | `--keep-alive` | worker 队列空时保持常驻 |
 | `-O PATH` / `--output PATH` | 导出抓取结果到文件（覆盖写，等价 `FEED_OUTPUT=...` + `FEED_APPEND=False`） |
 | `-o PATH` / `--output-append PATH` | 追加到导出文件（`FEED_OUTPUT=...` + `FEED_APPEND=True`） |
@@ -108,10 +106,10 @@ CLI 参数与 `-s` 位于最高层：
 pcrawl crawl my-spider \
   --settings-module myproject.settings \
   --workers 8 \
-  --queue redis \
-  --redis-url redis://localhost:6379/1 \
+  --purser local \
   -s DOWNLOAD_TIMEOUT=20 \
   -s USER_AGENT='mybot/1.0' \
+  -s INFLIGHT_TIMEOUT=600 \
   -s REQUEST_RETRY_HTTP_CODES='(429, 503)' \
   --json
 ```
@@ -210,15 +208,13 @@ pcrawl genspider example example.com
 pcrawl list
 pcrawl crawl example --json
 
-# 多进程 + Redis
+# 多进程单机扩展：队列由 MultiProcessSpider 决定，走共享内存
 pcrawl crawl store-spider \
   --workers 8 \
-  --queue redis \
-  --redis-url redis://redis:6379/0 \
   --purser local
 
 # 常驻 worker，等待外部投递任务
-pcrawl crawl worker-spider --keep-alive --queue redis
+pcrawl crawl worker-spider --keep-alive
 
 # 日志文件
 pcrawl crawl example --logfile run.log --loglevel DEBUG

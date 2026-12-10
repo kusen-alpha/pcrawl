@@ -1,0 +1,184 @@
+"""Lazy purser integration helpers.
+
+pcrawl stays importable without purser installed, so every purser import in
+this module happens inside a function.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .exceptions import ConfigError
+from .utils import load_object
+
+logger = logging.getLogger("pcrawl.purser")
+
+_EXHAUSTED = ("PoolEmpty", "PoolExhausted", "QuotaExceeded", "NoSuitableResource")
+_LEASE_LOST = ("LeaseLost", "LeaseExpired", "LeaseRevoked")
+
+
+def _purser() -> Any:
+    import purser
+
+    return purser
+
+
+@dataclass(frozen=True)
+class PurserHandoff:
+    """Parent-side purser data a worker needs to rebuild its own handle."""
+
+    address: str
+    pools: dict[str, str]
+    resource_types: dict[str, str]
+    sync: bool = False
+
+    def typed_resource_types(self) -> dict[str, type]:
+        types: dict[str, type] = {}
+        for kind, path in self.resource_types.items():
+            try:
+                types[str(kind)] = load_object(path)
+            except Exception:
+                logger.warning(
+                    "could not restore resource type %r from %r",
+                    kind,
+                    path,
+                    exc_info=True,
+                )
+        return types
+
+    def to_config(self) -> dict[str, Any]:
+        return {
+            "address": self.address,
+            "pools": dict(self.pools),
+            "resource_types": dict(self.resource_types),
+            "sync": self.sync,
+        }
+
+    @classmethod
+    def from_config(cls, data: Mapping[str, Any]) -> PurserHandoff:
+        return cls(
+            address=str(data["address"]),
+            pools={str(k): str(v) for k, v in (data.get("pools") or {}).items()},
+            resource_types={
+                str(k): str(v) for k, v in (data.get("resource_types") or {}).items()
+            },
+            sync=bool(data.get("sync")),
+        )
+
+
+def exhausted_errors() -> tuple[type[BaseException], ...]:
+    """Exceptions that mean "no resource right now"; wait and retry."""
+
+    module = _purser()
+    return tuple(getattr(module, name) for name in _EXHAUSTED)
+
+
+def lease_lost_errors() -> tuple[type[BaseException], ...]:
+    """Exceptions that mean "this resource is gone"; recycle the session."""
+
+    module = _purser()
+    return tuple(getattr(module, name) for name in _LEASE_LOST)
+
+
+def validate_purser(purser: Any, *, mode: str, purser_mode: str) -> None:
+    """Reject a purser object that cannot serve this execution mode."""
+
+    module = _purser()
+    embedded = isinstance(purser, module.EmbeddedPurser)
+    process = isinstance(purser, (module.ProcessPurser, module.SyncProcessPurser))
+    if not (embedded or process):
+        raise ConfigError(
+            "start_resources must return an EmbeddedPurser, a ProcessPurser, "
+            f"a SyncProcessPurser or None; got {type(purser).__name__}"
+        )
+    if embedded and mode in ("thread", "process"):
+        raise ConfigError(
+            f"{mode} mode cannot share an EmbeddedPurser across workers; "
+            "return a ProcessPurser instead"
+        )
+    if purser_mode == "off":
+        raise ConfigError(
+            "purser_mode='off' forbids start_resources from returning a purser"
+        )
+    if purser_mode == "embedded" and not embedded:
+        raise ConfigError("purser_mode='embedded' expects an EmbeddedPurser")
+    if purser_mode == "local" and not process:
+        raise ConfigError("purser_mode='local' expects a ProcessPurser")
+
+
+def handoff_from(purser: Any) -> PurserHandoff | None:
+    """Serialize what workers need; ``None`` for an in-process purser."""
+
+    address = scheduler_address(purser)
+    if address is None:
+        return None
+    return PurserHandoff(
+        address=address,
+        pools=pool_kinds(purser),
+        resource_types=resource_type_paths(purser),
+        sync=isinstance(purser, _purser().SyncProcessPurser),
+    )
+
+
+def pool_kinds(purser: Any) -> dict[str, str]:
+    """Pool name -> kind for the pools the parent process registered."""
+
+    kinds: dict[str, str] = {}
+    for name, pool in dict(purser.pools).items():
+        kind = getattr(pool, "kind", None)
+        if kind:
+            kinds[str(name)] = str(kind)
+    return kinds
+
+
+def resource_type_paths(purser: Any) -> dict[str, str]:
+    """Kind -> ``module:qualname`` map used to restore types in workers."""
+
+    paths: dict[str, str] = {}
+    for kind, cls in dict(purser.resource_types).items():
+        module = getattr(cls, "__module__", "")
+        qualname = getattr(cls, "__qualname__", "")
+        if module and qualname and "<locals>" not in qualname:
+            paths[str(kind)] = f"{module}:{qualname}"
+    return paths
+
+
+def scheduler_address(purser: Any) -> str | None:
+    """Serialize a ProcessPurser scheduler address for worker processes."""
+
+    address = getattr(purser, "address", None)
+    if address is None:
+        return None
+    return str(address.to_env())
+
+
+def open_worker_purser(
+    address: str,
+    resource_types: Mapping[str, type] | None,
+    pools: Mapping[str, str] | None,
+    sync: bool = False,
+) -> Any:
+    """Attach this process to the scheduler and track every parent pool."""
+
+    module = _purser()
+    factory = module.SyncProcessPurser if sync else module.ProcessPurser
+    handle = factory.worker(
+        address=address,
+        resource_types=dict(resource_types or {}),
+    )
+    for name, kind in (pools or {}).items():
+        handle.ensure_pool(name, kind)
+    return handle
+
+
+async def close_worker_purser(*, sync: bool = False) -> None:
+    """Drop the worker handles cached by this process."""
+
+    module = _purser()
+    if sync:
+        module.SyncProcessPurser.close_worker()
+    else:
+        await module.ProcessPurser.close_worker()

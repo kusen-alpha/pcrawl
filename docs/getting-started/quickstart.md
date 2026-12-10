@@ -102,7 +102,7 @@ class ProcessSpider(MultiProcessSpider, SimpleSpider):
     pass
 ```
 
-`ProcessSpider.execution_mode == "process"`。混入模式时**模式基类必须放在最左侧**，否则会继承到 `SimpleSpider` 的 `async`。多进程模式要求共享内存或 Redis 队列；默认会使用 `multiprocessing.Manager`。
+`ProcessSpider.execution_mode == "process"`。混入模式时**模式基类必须放在最左侧**，否则会继承到 `SimpleSpider` 的 `async`。多进程模式只在本机运行，任务与请求队列由 `multiprocessing.Manager` 的共享内存承载，不需要任何外部服务。
 
 ## 下一步
 

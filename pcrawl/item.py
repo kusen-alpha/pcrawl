@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 
 class Item(dict[str, Any]):
@@ -14,5 +15,5 @@ class Item(dict[str, Any]):
         super().__init__(*args, **kwargs)
 
     @classmethod
-    def from_mapping(cls, value: Mapping[str, Any]) -> "Item":
+    def from_mapping(cls, value: Mapping[str, Any]) -> Item:
         return cls(value)

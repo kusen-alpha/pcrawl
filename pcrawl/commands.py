@@ -94,13 +94,10 @@ def setting_overrides(
     parser: argparse.ArgumentParser,
 ) -> dict[str, Any]:
     changes: dict[str, Any] = {}
-    for field in ("workers", "redis_url", "keep_alive"):
+    for field in ("workers", "keep_alive"):
         value = getattr(args, field, None)
         if value is not None:
             changes[field] = value
-    queue = getattr(args, "queue", None)
-    if queue is not None:
-        changes["queue_backend"] = queue
     purser = getattr(args, "purser", None)
     if purser is not None:
         changes["purser_mode"] = purser
@@ -274,8 +271,6 @@ class CrawlCommand(Command):
             "spider", metavar="NAME", help="spider name registered in SPIDER_MODULES"
         )
         parser.add_argument("--workers", type=int)
-        parser.add_argument("--queue", choices=("memory", "redis"))
-        parser.add_argument("--redis-url")
         parser.add_argument("--purser", choices=("auto", "off", "embedded", "local"))
         parser.add_argument("--keep-alive", action="store_true", default=None)
         parser.add_argument(

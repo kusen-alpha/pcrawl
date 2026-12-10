@@ -4,8 +4,8 @@ import asyncio
 import hashlib
 import importlib
 import inspect
-from collections.abc import AsyncIterable, Iterable, Mapping
-from typing import Any, AsyncIterator, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from typing import Any, cast, overload
 from urllib.parse import urldefrag
 
 from .exceptions import ConfigError
@@ -32,7 +32,7 @@ async def iter_results(value: Any) -> AsyncIterator[Any]:
         yield value
         return
     if hasattr(value, "__aiter__"):
-        async for item in value:  # type: ignore[union-attr]
+        async for item in value:
             yield item
         return
     if isinstance(value, AsyncIterable):
@@ -163,9 +163,8 @@ def accepts_no_required_args(func: Callable[..., Any]) -> bool:
             inspect.Parameter.POSITIONAL_ONLY,
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
-        ):
-            if param.default is inspect.Parameter.empty:
-                return False
+        ) and param.default is inspect.Parameter.empty:
+            return False
     return True
 
 
@@ -175,6 +174,13 @@ def accepts_named_parameter(func: Callable[..., Any], name: str) -> bool:
     except (TypeError, ValueError):
         return False
     return name in signature.parameters
+
+
+def accepts_positional_count(func: Callable[..., Any], count: int) -> bool:
+    """Whether ``func`` can be called with ``count`` positional arguments."""
+
+    positional, has_varargs, _ = _positional_signature(func)
+    return has_varargs or positional >= count
 
 
 async def call_spider_callback(
@@ -257,27 +263,6 @@ def request_fingerprint(request: Any) -> str:
     return digest.hexdigest()
 
 
-async def call_with_context(
-    func: Callable[..., Any],
-    first_arg: Any,
-    ctx: Any,
-) -> Any:
-    """Call ``func(first_arg[, ctx])`` based on its declared signature."""
-
-    count, has_varargs, has_varkw = _positional_signature(func)
-    if count == 0:
-        if has_varargs:
-            return await maybe_await(func(first_arg, ctx))
-        return await maybe_await(func())
-    if count == 1:
-        if has_varkw:
-            return await maybe_await(func(first_arg, ctx=ctx))
-        if has_varargs:
-            return await maybe_await(func(first_arg, ctx))
-        return await maybe_await(func(first_arg))
-    return await maybe_await(func(first_arg, ctx))
-
-
 async def call_with_task_context(
     func: Callable[..., Any],
     task: Any,
@@ -309,6 +294,29 @@ async def call_maybe_ctx(func: Callable[..., Any], ctx: Any = None) -> Any:
     return await maybe_await(func())
 
 
+async def call_with_ctx_reason(func: Callable[..., Any], ctx: Any, reason: Any) -> Any:
+    """Call ``func([ctx[, reason]])`` based on its declared signature."""
+
+    count, has_varargs, _ = _positional_signature(func)
+    if has_varargs or count >= 2:
+        return await maybe_await(func(ctx, reason))
+    if count == 1:
+        return await maybe_await(func(ctx))
+    return await maybe_await(func())
+
+
+@overload
+def resolve_callable(
+    spider: Any, value: Any, default: Callable[..., Any]
+) -> Callable[..., Any]: ...
+
+
+@overload
+def resolve_callable(
+    spider: Any, value: Any, default: None = None
+) -> Callable[..., Any] | None: ...
+
+
 def resolve_callable(
     spider: Any,
     value: Any,
@@ -321,7 +329,7 @@ def resolve_callable(
         if resolved is not None:
             if not callable(resolved):
                 raise TypeError(f"spider attribute {value!r} is not callable")
-            return resolved
+            return cast(Callable[..., Any], resolved)
         try:
             resolved = load_object(value)
         except (ValueError, ImportError, AttributeError) as exc:
@@ -331,9 +339,9 @@ def resolve_callable(
             ) from exc
         if not callable(resolved):
             raise TypeError(f"{value!r} is not callable")
-        return resolved
+        return cast(Callable[..., Any], resolved)
     if callable(value):
-        return value
+        return cast(Callable[..., Any], value)
     raise TypeError(f"callback must be a string or callable, got {type(value)!r}")
 
 

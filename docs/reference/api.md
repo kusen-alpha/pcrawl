@@ -24,12 +24,14 @@ CrawlerEngine(
 | `mode` | 由 Spider 类解析出的 `inline` / `async` / `thread` / `process` |
 | `settings` | 合并后的 `Settings` |
 | `signals` / `stats` | 引擎级信号与统计 |
-| `resources` | 启动后的 `ResourceManager`；未启动为 `None` |
-| `scheduler` | `local` 资源后端时的 `LocalScheduler` |
+| `purser` | `start_resources` 返回的 purser 实例；运行结束后置回 `None` |
 | `run()` | 同步执行，返回 `stats.snapshot()` |
 | `run_async()` | 在已有事件循环中执行 |
 
 构造时会完成设置合并、模式解析和 `validate()`；`thread` / `process` 显式使用 `purser_mode="embedded"` 会立即报 `ConfigError`。
+
+- 仅在主线程安装 `SIGINT` / `SIGTERM` / `SIGBREAK` 处理器：收到信号后置停止事件，关闭原因记为 `"shutdown"`，并在 worker 退出时把在途条目 `nack` 回队列；
+- `process` 模式下 worker 进程异常退出且重启次数未超过 `WORKER_RESTART_LIMIT`（默认 `1`）时会重启该 worker，并立即回收它遗留的在途条目；超限后以 `WorkerError` 结束运行。
 
 ## Spider
 
@@ -46,44 +48,17 @@ CrawlerEngine(
 
 ```python
 SpiderContext(
-    spider, settings, session, resources, stats, signals,
+    spider, settings, session, purser, stats, signals,
     worker_id, runtime, downloader,
 )
 ```
 
 | 成员 | 说明 |
 | --- | --- |
-| `get_lease(name)` | live `LeaseHandle`；请求级优先，其次会话级 |
-| `get_pool(name)` | 会话感知的 `ManagedPool`；管理方法转发底层池，租约方法登记到 session/request |
-| `invalidate(outcome)` | 标记会话租约 outcome；当前条目结束后回收会话 |
-| `request_leases` | 当前请求的租约快照 |
-| `user` | `session.user` 的快捷方式 |
-
-### `RemotePool`
-
-`PurserRuntime.create_pool()` 在 `thread` / `process` 模式返回的原始池。读取与管理方法（`stats()`、`counts()`、`describe()`、`query()`、`get()`、`require()`、`leases()`、`upsert()`、`generate()`、`top_up()`、`ban()` 等）与 `purser.ResourcePool` 同名，全部为 `async`，经本地调度 RPC 执行。`upsert()` / `generate()` 返回 `ImportReport`，资源读取返回 `Resource`，`leases()` 返回租约对象；`kind` / `profile` 从建池信息还原。
-
-原始池上的 `acquire()` / `release()` / `renew()` / `lease()` 不在可移植子集内：local 模式调用会抛 `ConfigError`。回调侧租约请使用 `ctx.get_pool()` 返回的 `ManagedPool`。
-
-### `ManagedPool`
-
-`ctx.get_pool(name)` 的返回值，按 `SpiderContext` 缓存：
-
-```python
-await pool.acquire(req=None, **overrides) -> LeaseHandle
-await pool.release(lease=None, *, outcome=None, used=None) -> bool
-await pool.renew(lease=None) -> bool
-await pool.renew(lease=None) -> bool
-async with pool.lease(req=None, **overrides) as handle: ...
-```
-
-- `acquire()`：当前请求已有 live 请求级租约时复用它；否则获取 session 级租约。
-- `release()`：`lease` 省略时请求级优先；请求级租约允许手动释放，之后请求结束时的自动释放为 no-op；会话级租约走 `session.release()`。无租约返回 `True`，外来/未登记 handle 抛 `ConfigError`，`used < 0` 抛 `ConfigError`。
-- `renew()`：续租当前 live handle；没有租约返回 `False`。
-- `lease()`：请求级租约已存在时 yield 且不提前释放；否则按会话作用域释放。
-- `stats()`、`counts()`、`query()`、`get()`、`require()`、`leases()`、`upsert()`、`generate()`、`ban()` 等原样转发底层池。
-- `pool.raw` 是底层原始池；`acquire_many()` / `acquire_bundle()` / `release_bundle()` 抛 `ConfigError`；当前 session/request consumer 的 `release_consumer()` 抛 `ConfigError`；对象不可 pickle。
-- 回调内动态 `acquire()` 得到 session 级租约；请求级资源仍必须通过 `Request.resources` 声明。
+| `purser` | `start_resources` 返回的 purser 实例；`ctx.purser.pool(name)` 取池 |
+| `session` | 当前 `WorkerSession`；seed 阶段为 `None` |
+| `invalidate(outcome)` | 标记会话不可用；当前条目结束后回收会话 |
+| `user` | `session.user` 的快捷方式；无会话时访问会报 `ConfigError` |
 
 ## 数据对象
 
@@ -118,7 +93,6 @@ Request(
     priority: int = 0,
     dont_filter: bool = False,
     route: str = "",
-    resources: dict[str, Any] = {},
     retries: int = 0,
     max_retries: int | None = None,
     parent_task_id: str | None = None,
@@ -131,13 +105,15 @@ Request(
 | `copy(**changes)` | 复制并覆盖字段 |
 | `to_dict()` / `from_dict()` | 队列序列化；bytes body 会 base64 编码 |
 
-`thread` / `process` 或 Redis 队列要求 `callback` 与 `errback` 是字符串、模块级函数或绑定到 spider 的方法。thread 模式在 claim 后把绑定方法重绑定到执行 worker，process 模式在入队序列化时转换。
+`thread` / `process` 模式要求 `callback` 与 `errback` 是字符串、模块级函数或绑定到 spider 的方法。`thread` 模式在 claim 后把绑定方法重绑定到执行 worker，`process` 模式在入队序列化时转换。
 
 ### `Response`
 
 | 属性/方法 | 说明 |
 | --- | --- |
 | `url` / `status` / `headers` / `body` / `request` / `meta` | 原始响应 |
+| `encoding` | 响应编码；`None` 时按 UTF-8 解码 |
+| `cookies` | 本次响应的原始 `Set-Cookie` 头字符串元组（`tuple[str, ...]`，默认空元组） |
 | `text` | 按 `encoding`（默认 UTF-8）解码，错误替换 |
 | `json()` | 解析 `text` |
 | `ok` | `200 <= status < 400` |
@@ -147,6 +123,8 @@ Request(
 | `urljoin(url)` | 基于 `base_url` 拼接 |
 | `follow(url, callback=None, **kwargs)` | 创建新 `Request`，默认继承当前 callback/meta/cb_kwargs/route/priority |
 | `follow_all(urls, callback=None, **kwargs)` | 生成多个 `Request` |
+
+`Response.cookies` 只包含当前响应带回的 `Set-Cookie` 头原文：不包含会话此前累积的 cookie，也不提供按键取值。真正参与后续请求的是会话级 CookieJar（`ctx.session.cookies`），由下载器在每次请求时统一应用，详见 [资源会话](../guides/resources.md)。
 
 ### `RequestFailure`
 
@@ -185,95 +163,89 @@ Settings.from_module(module, *, base=None)
 
 ## 资源
 
-### `PurserRuntime`
+pcrawl 不导出任何资源包装类型；资源 API 全部来自 purser：
 
-`start_resources(purser_runtime[, ctx])` 收到的门面，构造由引擎完成。它是 pcrawl 的选择器，不是 purser 自带类型；未声明池时解析为 `off` 且不导入 purser：
+| 对象 | 来源 | 说明 |
+| --- | --- | --- |
+| `EmbeddedPurser` | `purser` | `inline` / `async` 模式使用的进程内实现（`Purser` 的别名） |
+| `ProcessPurser` / `SyncProcessPurser` | `purser` | `thread` / `process` 模式使用的本地调度进程门面；worker 侧用对应的 `worker(address)` 入口连接 |
+| `ResourcePool` / `RemotePool` / `SyncRemotePool` | `purser` | `create_pool()` / `pool(name)` 的返回值；方法同名同形，`RemotePool` 全为 `async`，`SyncRemotePool` 为同步 |
+| `Lease` / `StatelessLease` / `RemoteLease` | `purser` | `pool.acquire()` 的返回值；`payload`、`resource`、`rid`、`used`、`outcome`、`release(...)` |
+| `AcquireRequest` / `UsageOutcome` | `purser` | 获取参数与归还结果枚举 |
+| 资源异常 | `purser` | `PoolEmpty`、`PoolExhausted`、`QuotaExceeded`、`NoSuitableResource`、`LeaseLost`、`LeaseExpired`、`LeaseRevoked` 等 |
 
-```python
-purser_runtime.register_adapter(adapter)
-purser_runtime.create_pool(name, kind, *, config=None, profile=None, **overrides) -> ResourcePool | RemotePool
-purser_runtime.ensure_pool(name, kind, *, config=None, profile=None, **overrides)
-purser_runtime.get_pool(name, *, default=...)
-purser_runtime.pools        # Mapping[str, Pool] 只读快照
-purser_runtime.get_pool_names()
-```
+pcrawl 侧的约定：
 
-- `register_adapter()` 可在建池前后调用；已在运行的后端会立即收到 adapter。local 模式要求 adapter 可导入，带参数的实例用 `purser.AdapterSpec.of(...)`；
-- `create_pool()` / `ensure_pool()` / `get_pool()` / `pools` 与 purser 对齐，返回值就是**原始池对象**，后续直接用 `pool.upsert()`、`pool.stats()` 等池方法；租约应通过 `ctx.get_pool()` / `session.acquire()` / `Request.resources` 获取；
-- `overrides` 直接传给 `Purser.create_pool`，`lease_ttl` 未指定时使用 `Settings.lease_ttl`；
-- 后端在首次声明池时按执行模式延迟创建；没有池时保持 `off`。
+- `start_resources(*, mode)` 返回 `EmbeddedPurser` / `ProcessPurser` / `SyncProcessPurser` / `None`，引擎负责校验、启动与关闭；
+- worker 内通过 `ctx.purser.pool(name)`（即 purser 的 `get_pool` 别名）访问池，直接用原生的 `acquire()` / `upsert()` / `admin.ban()` 等方法；
+- 需要框架代管的租约放入 `ctx.session.leases`，会话结束时自动 `release`；
+- 引擎识别 purser 的“无资源”异常做打开会话重试，识别“租约丢失”异常做会话重建；不转换异常类型。
 
-### 池对象
-
-| 模式 | `create_pool()` 返回 |
-| --- | --- |
-| `inline` / `async` | 原生 `purser.ResourcePool` |
-| `thread` / `process` | `RemotePool`，经本地调度 RPC 执行同名读取与管理方法 |
-
-`upsert()` / `generate()` 在两种模式下都返回 purser 的 `ImportReport`：`imported`、`updated`、`skipped`、`errors`、`validation`、`batch_id`，以及只读 `total`。
-
-`RemotePool` 的 `get()` / `require()` / `query()` 返回 `Resource`，`leases()` 返回与 embedded 同字段的租约对象，`kind` / `profile` 属性从建池信息还原。local 模式读取的是 describe 快照，payload 默认脱敏。`counts(by_name=True)` 在两种模式下都返回字符串 key。
-
-原始池对象上的 `acquire()` / `release()` / `renew()` / `lease()` 不属于可移植子集；local 模式会抛 `ConfigError`，embedded 模式保留原生方法但绕过 pcrawl 托管生命周期。回调侧租约入口是 `ctx.get_pool()` 返回的 `ManagedPool`；`create_pool()` / `ResourceManager.pool()` 仍返回原始池。
-
-### `LeaseHandle`
-
-| 属性/方法 | 说明 |
-| --- | --- |
-| `name` / `pool` / `token` / `resource_id` | 租约标识 |
-| `payload` | 资源 payload 的副本 |
-| `resource` | 后端恢复的资源对象 |
-| `consumer` / `slots` / `priority` | 租约归属与并发信息 |
-| `started_at` / `expires_at` / `heartbeat_at` | 租约时间戳 |
-| `trace_id` / `target` | 透传字段 |
-| `tags` / `used` / `outcome` / `released` | 状态 |
-| `expired(now=None)` | 是否已过期 |
-| `mark_used(count=1)` | 累加使用次数，超 `use_limit` 抛 `ResourceInvalid` |
-| `set_outcome(outcome)` | 设置归还 outcome，接受 `ResourceOutcome` / `UsageOutcome` / 字符串 |
-| `renew()` | 手动续租，返回是否成功 |
-| `release(outcome=None, used=None)` | 归还租约，幂等 |
+详见 [资源会话](../guides/resources.md)。
 
 ### `WorkerSession`
 
 | 方法 | 说明 |
 | --- | --- |
-| `get(name)` / `session[name]` / `name in session` | 访问租约 |
-| `acquire(pool, req=None, **overrides)` | 获取 session 租约；`req` 接受 `AcquireRequest` / mapping |
-| `lease(pool, req=None, **overrides)` | 异步上下文管理器；退出时释放，已持有的池不会提前释放 |
-| `release(name, outcome=None, used=None)` | 释放单个租约 |
-| `release_all(outcome=None)` | 停止心跳并按序释放全部租约 |
-| `invalidate(outcome)` | 标记会话全部租约为该 outcome，并请求回收会话 |
-| `invalidated` / `lease_lost` | 会话失效标记；worker 在安全点重建会话 |
-| `start_heartbeat(interval)` / `stop_heartbeat()` | 手动控制心跳 |
-
-### `ResourceOutcome`
-
-| 值 | 含义 |
-| --- | --- |
-| `OK` | 正常使用 |
-| `CAPTCHA` | 遇到验证码 |
-| `RATE_LIMITED` | 被限流 |
-| `BANNED` | 被封禁 |
-| `TIMEOUT` | 资源侧超时 |
-| `NETWORK_ERROR` | 网络失败（默认失败 outcome） |
-| `QUOTA_EXHAUSTED` | 使用次数耗尽 |
-| `PREEMPTED` | 被抢占 |
-
-请求级租约覆盖下载、callback / errback 和 yield 结果处理（含 Pipeline）。下载成功默认 `OK`，下载异常默认 `NETWORK_ERROR`；`LeaseHandle.set_outcome()` 显式设置优先于请求级默认值。可写 `request.meta["pcrawl_resource_outcome"]` 设置该请求的默认 outcome，支持枚举值或字符串。
+| `id` / `worker_id` | 会话与 worker 标识 |
+| `leases` / `user` | 池名 → 租约；会话本地状态 |
+| `cookies` | 会话级 `CookieJar`；由下载器读写，随会话销毁而丢弃 |
+| `release(name, *, outcome=None)` | 释放并移除单个租约；`outcome` 为关键字参数 |
+| `release_all(*, outcome=None)` | 释放全部租约；单个失败只记日志 |
+| `invalidate(outcome)` | 标记会话失效，当前条目收尾后重建 |
+| `invalidated` / `outcome` | 失效标记与回收原因 |
 
 ## 队列
 
 | 类 | 用途 |
 | --- | --- |
-| `TaskQueue` / `RequestQueue` | 抽象接口：`open` / `close` / `put` / `claim` / `ack` / `nack` / `size` |
+| `TaskQueue` / `RequestQueue` | 抽象接口：`open` / `close` / `put` / `claim` / `ack` / `nack` / `heartbeat` / `size` |
 | `MemoryTaskQueue(poll_interval=0.05, order="fifo")` | 进程内任务队列 |
-| `MemoryRequestQueue(poll_interval=0.05, order="fifo", dedup_ttl=0.0)` | 进程内请求队列 |
-| `SharedMemoryTaskQueue(...)` | Manager 共享任务队列 |
-| `SharedMemoryRequestQueue(...)` | Manager 共享请求队列 |
-| `RedisTaskQueue(settings)` | Redis 任务队列 |
-| `RedisRequestQueue(settings)` | Redis 请求队列 |
+| `MemoryRequestQueue(poll_interval=0.05, order="fifo", dedup_ttl=86400.0, dedup_capacity=1_000_000)` | 进程内请求队列，带指纹去重 |
+| `SharedMemoryTaskQueue(tasks, lock, *, order="fifo", ...)` | `multiprocessing.Manager` 共享任务队列，`process` 模式使用 |
+| `SharedMemoryRequestQueue(requests, lock, dedup, *, order="fifo", ...)` | Manager 共享请求队列，指纹表同样由 `Manager` 保存 |
 
-`claim(routes=None, timeout=0.0)` 返回条目或 `None`；`put` 返回 `False` 表示被去重过滤。
+| 方法 | 说明 |
+| --- | --- |
+| `put(task)` | 任务入队，无返回值 |
+| `put(request, *, skip_dedup=False)` | 请求入队；返回 `False` 表示被指纹去重过滤 |
+| `claim(routes=None, timeout=0.0)` | 领取一条或返回 `None`；`timeout=0` 为非阻塞 |
+| `ack(item)` | 处理完成，移出在途表 |
+| `nack(item, delay=0.0)` | 退回队列；`delay > 0` 进入延迟队列 |
+| `heartbeat(ids)` | 续期在途条目的 deadline（共享内存队列） |
+| `size()` | 未完成条目数，包含在途条目 |
+| `ready_size()` | 尚未领取的条目数，不含在途条目；背压使用该指标 |
+| `claimed_count()` | 累计领取成功次数（单调递增），供背压判断是否有人在消费 |
+
+投递语义为 **at-least-once**：同一条 task/request 可能被执行多次，业务侧需保证幂等。共享内存队列把在途条目放进 `Manager` 字典并记录 deadline，心跳停止或 worker 崩溃后条目会被重新入队；内存队列的 `ack` / `heartbeat` 为空操作，重投只能由 `nack` 触发。
+
+`request_high_watermark > 0` 时，生产新请求前若就绪条目达到高水位，worker 会暂停生产；每次暂停都会观察 `claimed_count()`，若一个轮询周期内没有新的领取（说明没有兄弟 worker 在腾空间）就恢复生产，避免所有 worker 同时生产导致队列无人消费的死锁。单 worker 模式生产者即消费者，该阀门自动跳过。
+
+请求去重由 `REQUEST_DEDUP_TTL`（默认 `86400.0` 秒，`<= 0` 表示不按时间过期）与 `REQUEST_DEDUP_CAPACITY`（默认 `1_000_000`，`0` 表示不限制）控制；容量超限时先清理过期指纹，再按插入顺序淘汰最旧指纹。
+
+`SharedMemory*` 通常不必手动构造：`CrawlerEngine` 在 `process` 模式下自行用 `Manager` 对象创建它们，传入自定义实现时需要保持上述方法签名。
+
+## 组件 Protocol
+
+五个 `runtime_checkable` Protocol，只约束最小签名，可用于类型标注和 `isinstance` 检查：
+
+| Protocol | 必需成员 | 声明位置 |
+| --- | --- | --- |
+| `Downloader` | `fetch(request)`、`close()`、可写 `cookies` | `DOWNLOADER` |
+| `DownloaderMiddleware` | `process_request`、`process_response` | `DOWNLOADER_MIDDLEWARES` |
+| `SpiderMiddleware` | `process_task`、`process_item` | `SPIDER_MIDDLEWARES` |
+| `ItemPipeline` | `process_item` | `ITEM_PIPELINES` |
+| `StatsExporter` | `export(stats)` | `STATS_EXPORTERS` |
+
+```python
+from pcrawl import DownloaderMiddleware, StatsExporter
+
+
+def is_exporter(component: object) -> bool:
+    return isinstance(component, StatsExporter)  # runtime_checkable 只检查成员是否存在
+```
+
+`open` / `close` / `process_exception` / `make` / `from_settings` 等钩子都是可选的，运行时按存在性调用；空类不满足任何 Protocol。
 
 ## 观测
 
@@ -281,9 +253,66 @@ purser_runtime.get_pool_names()
 
 `inc(key, value=1)` / `set(key, value)` / `get(key, default=0)` / `snapshot()` / `merge(values)`。
 
+计数器清单见 [信号与统计](../guides/observability.md)。
+
 ### `SignalManager`
 
-`connect(signal, handler)` / `disconnect(signal, handler)` / `send(signal, **kwargs)`。信号常量与参数见 [信号与统计](../guides/observability.md)。
+`connect(signal, handler)` / `disconnect(signal, handler)` / `send(signal, **kwargs)`。处理器可同步或异步，异常只记日志、不影响采集。信号常量与触发时机见下表，计数器语义见 [信号与统计](../guides/observability.md)。
+
+| 信号常量 | 触发时机 | `send` 关键字参数 |
+| --- | --- | --- |
+| `SPIDER_OPENED` | `open_spider` 之后、worker 启动之前 | `spider` |
+| `SPIDER_CLOSED` | 全部 worker 结束、队列与 purser 关闭之后 | `spider`、`stats` |
+| `WORKER_STARTED` | worker 的中间件与 Pipeline 打开之后 | `worker_id`、`spider` |
+| `WORKER_STOPPED` | worker 运行结束时（已 `nack` 在途条目、关闭组件） | `worker_id`、`spider` |
+| `SESSION_OPENED` | `open_session` 成功返回后 | `worker_id`、`session` |
+| `SESSION_CLOSED` | `close_session` 执行完、租约归还后 | `worker_id`、`session` |
+| `TASK_RECEIVED` | worker 领取到 task，`start_requests` 之前 | `task`、`worker_id` |
+| `TASK_SUCCEEDED` | task 的 `start_requests` 正常返回并 `ack` 后 | `task`、`worker_id` |
+| `TASK_FAILED` | 每次 task 失败尝试，`on_task_error` 之后、重试/丢弃判定 | `task`、`exception`、`worker_id` |
+| `TASK_DROPPED` | task 重试耗尽被丢弃，`on_task_dropped` 之后 | `task`、`exception`、`worker_id` |
+| `REQUEST_RECEIVED` | worker 领取到 request，下载之前 | `request`、`worker_id` |
+| `REQUEST_SUCCEEDED` | 下载与回调都成功并 `ack` 后 | `request`、`worker_id` |
+| `REQUEST_FAILED` | 每次请求失败尝试：下载异常、命中重试状态码，或回调抛异常 | `request`、`exception`、`response`、`worker_id` |
+| `REQUEST_DROPPED` | 请求重试耗尽被丢弃，或回调异常导致结果被丢弃 | `request`、`failure`、`worker_id` |
+| `ITEM_SCRAPED` | Item 依次通过 Spider 中间件与全部 Pipeline 之后 | `item`、`worker_id` |
+
+- `*_FAILED` 在每次失败尝试时触发（包括之后会重试的失败），终态用 `*_DROPPED` 与 `*_retried` / `*_dropped` 计数区分；
+- `REQUEST_FAILED` 的 `response` 只在有响应时非 `None`；`REQUEST_DROPPED` 的 `failure` 是 `RequestFailure`。
+
+**各模式的可见性**：`inline` / `async` 的多个 worker 与 `thread` 的所有 worker 共用引擎的 `SignalManager`，父进程里 `connect` 的处理器都能收到事件。`process` 模式下每个子进程自建 `SignalManager`，`WORKER_*`、`SESSION_*`、`TASK_*`、`REQUEST_*`、`ITEM_SCRAPED` 只在子进程内触发——需要在父进程观测时，用 `StatsExporter` 或让子进程自己转发；父进程只负责 `SPIDER_OPENED` / `SPIDER_CLOSED`。
+
+### `StatsExporter`
+
+`STATS_EXPORTERS` 接受与 `ITEM_PIPELINES` 相同的声明形式（类路径字符串、类或实例），每个条目必须提供 `export(stats)`：
+
+```python
+from pcrawl import Settings
+
+
+class JsonlStatsExporter:
+    @classmethod
+    def from_settings(cls, settings):
+        return cls(settings.get("stats_path", "stats.jsonl"))
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    async def export(self, stats):
+        """stats 是 Stats.snapshot() 的全量字典；同步实现直接返回即可。"""
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(repr(stats))
+
+
+settings = Settings(
+    stats_interval=30.0,
+    stats_exporters=["myproject.exporters.JsonlStatsExporter"],
+)
+```
+
+- `STATS_INTERVAL`（默认 `10.0` 秒）控制采样与导出周期，`<= 0` 关闭周期任务；`LOG_ENABLED` 打开时每个周期还会用 `log_stats` 输出一行 INFO 汇总；
+- 每次采样前会读取 purser 池指标，写入 `pool.<name>.total` / `open` / `active_leases` / `waiting` / `avg_health` 与 `pool.<name>.counts.<state>`；
+- `export` 抛出的异常只记日志，不中断采集；运行结束、关闭队列之前还会执行一次最终导出。
 
 ## 日志
 
@@ -312,4 +341,4 @@ configure_logging(engine.settings)
 
 ## 错误
 
-`PcrawlError` 及其子类、outcome 与重试映射见 [错误处理](errors.md)。
+`PcrawlError` 及其子类（含 `WorkerError`）、重试与丢弃规则见 [错误处理](errors.md)。

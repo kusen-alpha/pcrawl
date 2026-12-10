@@ -26,7 +26,9 @@ class DownloaderMiddlewareManager:
             if hook:
                 await maybe_await(hook())
 
-    async def process_request(self, request: Request, spider: Any, ctx: Any):
+    async def process_request(
+        self, request: Request, spider: Any, ctx: Any
+    ) -> Any:
         for middleware in self.middlewares:
             hook = getattr(middleware, "process_request", None)
             if not hook:
@@ -42,7 +44,7 @@ class DownloaderMiddlewareManager:
         response: Response,
         spider: Any,
         ctx: Any,
-    ):
+    ) -> Any:
         current = response
         for middleware in reversed(self.middlewares):
             hook = getattr(middleware, "process_response", None)
@@ -59,7 +61,7 @@ class DownloaderMiddlewareManager:
         exc: BaseException,
         spider: Any,
         ctx: Any,
-    ):
+    ) -> Any:
         for middleware in reversed(self.middlewares):
             hook = getattr(middleware, "process_exception", None)
             if not hook:
@@ -74,7 +76,7 @@ class SpiderMiddlewareManager:
     def __init__(self, settings: Settings) -> None:
         self.middlewares = build_components(settings.spider_middlewares, settings)
 
-    async def process_task(self, task: Any, spider: Any, ctx: Any):
+    async def process_task(self, task: Any, spider: Any, ctx: Any) -> Any:
         current = task
         for middleware in self.middlewares:
             hook = getattr(middleware, "process_task", None)
@@ -84,7 +86,7 @@ class SpiderMiddlewareManager:
                     current = result
         return current
 
-    async def process_item(self, item: Any, spider: Any, ctx: Any):
+    async def process_item(self, item: Any, spider: Any, ctx: Any) -> Any:
         current = item
         for middleware in self.middlewares:
             hook = getattr(middleware, "process_item", None)

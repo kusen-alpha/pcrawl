@@ -1,36 +1,41 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
+from urllib.parse import urlsplit
 
-from .downloader import HttpDownloader
-from .exceptions import (
-    CloseSpider,
-    IgnoreRequest,
-    ResourceInvalid,
-    ResourceUnavailable,
-)
+from .downloader import build_downloader
+from .exceptions import CloseSpider, IgnoreRequest
 from .http import Request, RequestFailure, Response
 from .item import Item
 from .log import logformatter_adapter
 from .logformatter import build_logformatter
 from .middleware import DownloaderMiddlewareManager, SpiderMiddlewareManager
-from .outcomes import ResourceOutcome
 from .pipeline import PipelineManager
+from .purser_support import (
+    PurserHandoff,
+    exhausted_errors,
+    lease_lost_errors,
+    open_worker_purser,
+)
 from .queue import RequestQueue, TaskQueue
-from .resources import LeaseHandle, ResourceManager, WorkerSession
+from .robots import RobotsPolicy, bypasses_robots
+from .session import WorkerSession
 from .settings import Settings
 from .signals import (
     ITEM_SCRAPED,
+    REQUEST_DROPPED,
     REQUEST_FAILED,
     REQUEST_RECEIVED,
     REQUEST_SUCCEEDED,
     SESSION_CLOSED,
     SESSION_OPENED,
+    TASK_DROPPED,
     TASK_FAILED,
     TASK_RECEIVED,
     TASK_SUCCEEDED,
@@ -41,9 +46,11 @@ from .signals import (
 from .spider import Spider, SpiderContext
 from .stats import Stats
 from .task import Task
+from .throttle import InLoopThrottle
 from .utils import (
-    call_component_hook,
+    call_maybe_ctx,
     call_spider_callback,
+    call_with_ctx_reason,
     call_with_task_context,
     iter_results,
     maybe_await,
@@ -54,66 +61,6 @@ from .utils import (
 logger = logging.getLogger("pcrawl.runtime")
 
 
-class _RequestLeaseGroup:
-    """Acquire/release request-scoped resources around one request lifecycle."""
-
-    def __init__(
-        self,
-        runtime: "WorkerRuntime",
-        request: Request,
-        session: WorkerSession,
-        ctx: SpiderContext,
-    ) -> None:
-        self.runtime = runtime
-        self.request = request
-        self.session = session
-        self.ctx = ctx
-        self.handles: list[tuple[str, LeaseHandle]] = []
-
-    async def __aenter__(self) -> "_RequestLeaseGroup":
-        try:
-            for name, lease in self.request.resources.items():
-                handle = await self.runtime.resources.acquire(
-                    name,
-                    lease,
-                    consumer=f"{self.session.worker_id}:{self.session.id}:request",
-                )
-                self.handles.append((name, handle))
-                self.ctx.bind_request_lease(name, handle)
-                await call_component_hook(
-                    self.runtime.spider.bind_resource,
-                    self.request,
-                    name,
-                    handle,
-                    ctx=self.ctx,
-                )
-        except BaseException:
-            await self._release(ResourceOutcome.NETWORK_ERROR)
-            raise
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb) -> None:
-        raw = self.request.meta.get("pcrawl_resource_outcome", ResourceOutcome.OK)
-        outcome = (
-            raw
-            if isinstance(raw, ResourceOutcome)
-            else ResourceOutcome(str(getattr(raw, "value", raw)))
-        )
-        await self._release(outcome)
-
-    async def _release(self, outcome: ResourceOutcome) -> None:
-        names = [name for name, _ in self.handles]
-        try:
-            for name, handle in reversed(self.handles):
-                try:
-                    await handle.release(outcome=outcome)
-                except Exception:
-                    logger.exception("failed to release request resource %s", name)
-        finally:
-            self.handles.clear()
-            self.ctx.unbind_request_leases(names)
-
-
 class WorkerRuntime:
     def __init__(
         self,
@@ -122,7 +69,8 @@ class WorkerRuntime:
         settings: Settings,
         task_queue: TaskQueue,
         request_queue: RequestQueue,
-        resources: ResourceManager,
+        purser: Any = None,
+        handoff: PurserHandoff | None = None,
         worker_id: str,
         signals: SignalManager | None = None,
         stats: Stats | None = None,
@@ -135,7 +83,8 @@ class WorkerRuntime:
         self.settings = settings
         self.task_queue = task_queue
         self.request_queue = request_queue
-        self.resources = resources
+        self.purser = purser
+        self.handoff = handoff
         self.worker_id = worker_id
         self.signals = signals or SignalManager()
         self.stats = stats or Stats()
@@ -148,11 +97,22 @@ class WorkerRuntime:
         self.logformatter = build_logformatter(settings)
         self._stop = False
         self._prefer_request = False
-        self.downloader: HttpDownloader | None = None
+        self.downloader: Any = None
         self.downloader_middlewares: DownloaderMiddlewareManager | None = None
         self.spider_middlewares: SpiderMiddlewareManager | None = None
         self.pipelines: PipelineManager | None = None
         self.session: WorkerSession | None = None
+        self.throttle = throttle or InLoopThrottle(settings)
+        self.robots: RobotsPolicy | None = None
+        self._exhausted: tuple[type[BaseException], ...] = ()
+        self._lease_lost: tuple[type[BaseException], ...] = ()
+        self._inflight_tasks: dict[str, Task] = {}
+        self._inflight_requests: dict[str, Request] = {}
+        self._heartbeat_task: asyncio.Task[None] | None = None
+        self._domains: dict[str, str] = {}
+        if purser is not None:
+            self._exhausted = exhausted_errors()
+            self._lease_lost = lease_lost_errors()
 
     def stop(self) -> None:
         self._stop = True
@@ -186,10 +146,14 @@ class WorkerRuntime:
         return request.copy(callback=callback, errback=errback)
 
     async def run(self) -> None:
-        self.downloader = HttpDownloader(self.settings, throttle=self.throttle)
+        self.purser = await self._ensure_purser()
+        self.downloader = build_downloader(self.settings, self.throttle)
+        if self.settings.robotstxt_obey:
+            self.robots = RobotsPolicy(self.settings, self.downloader)
         self.downloader_middlewares = DownloaderMiddlewareManager(self.settings)
         self.spider_middlewares = SpiderMiddlewareManager(self.settings)
         self.pipelines = PipelineManager(self.settings)
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         await self.downloader_middlewares.open()
         await self.pipelines.open(self.spider)
         await self.signals.send(WORKER_STARTED, worker_id=self.worker_id, spider=self.spider)
@@ -202,11 +166,7 @@ class WorkerRuntime:
                     and await self._pending_size() == 0
                 ):
                     break
-                try:
-                    session = await self._open_session_with_retry()
-                except ResourceUnavailable as exc:
-                    logger.error("worker %s could not open session: %s", self.worker_id, exc)
-                    break
+                session = await self._open_session_with_retry()
                 if session is None:
                     break
                 self.session = session
@@ -222,6 +182,8 @@ class WorkerRuntime:
                     )
                     self.session = None
         finally:
+            await self._cancel_heartbeat()
+            await self._nack_inflight()
             if self.pipelines is not None:
                 await self.pipelines.close(self.spider)
             if self.downloader_middlewares is not None:
@@ -230,43 +192,96 @@ class WorkerRuntime:
                 await self.downloader.close()
             await self.signals.send(WORKER_STOPPED, worker_id=self.worker_id, spider=self.spider)
 
+    async def _heartbeat_loop(self) -> None:
+        interval = max(1.0, float(self.settings.inflight_timeout) / 3)
+        while True:
+            await asyncio.sleep(interval)
+            if self._inflight_tasks:
+                await self.task_queue.heartbeat(tuple(self._inflight_tasks))
+            if self._inflight_requests:
+                await self.request_queue.heartbeat(tuple(self._inflight_requests))
+
+    async def _cancel_heartbeat(self) -> None:
+        task, self._heartbeat_task = self._heartbeat_task, None
+        if task is None:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def _nack_inflight(self) -> None:
+        """Return work claimed by this worker before it stops.
+
+        Without this a graceful stop leaves items in the queue's in-flight
+        table until their deadline expires.
+        """
+
+        tasks, self._inflight_tasks = self._inflight_tasks, {}
+        for task in tasks.values():
+            try:
+                await self.task_queue.nack(task)
+            except Exception:
+                logger.exception("failed to nack in-flight task %s", task.id)
+        requests, self._inflight_requests = self._inflight_requests, {}
+        for request in requests.values():
+            try:
+                await self.request_queue.nack(request)
+            except Exception:
+                logger.exception("failed to nack in-flight request %s", request.url)
+
+    async def _ensure_purser(self) -> Any:
+        """Attach a worker handle when the engine passed a handoff."""
+
+        if self.purser is not None:
+            return self.purser
+        if self.handoff is None:
+            return None
+        self.purser = await asyncio.to_thread(
+            open_worker_purser,
+            self.handoff.address,
+            self.handoff.typed_resource_types(),
+            self.handoff.pools,
+            self.handoff.sync,
+        )
+        self._exhausted = exhausted_errors()
+        self._lease_lost = lease_lost_errors()
+        return self.purser
+
     async def _pending_size(self) -> int:
         return await self.task_queue.size() + await self.request_queue.size()
 
     async def _open_session_with_retry(self) -> WorkerSession | None:
-        deadline = (
-            None
-            if self.settings.resource_wait_timeout <= 0
-            else time.monotonic() + self.settings.resource_wait_timeout
-        )
+        attempts = 0
+        max_attempts = max(0, int(self.settings.resource_retries))
         while not self._should_stop():
             try:
                 return await self._open_session()
             except CloseSpider as exc:
                 self.request_close(exc.reason)
                 return None
-            except ResourceInvalid as exc:
-                logger.warning("session resource invalid: %s", exc)
-            except ResourceUnavailable as exc:
+            except self._lease_lost as exc:
+                attempts += 1
+                logger.warning("session resource lost during open: %s", exc)
+            except self._exhausted as exc:
+                attempts += 1
                 logger.info("waiting for resources: %s", exc)
-            if deadline is not None and time.monotonic() >= deadline:
-                raise ResourceUnavailable("timed out waiting for session resources")
+            if attempts > max_attempts:
+                logger.error(
+                    "worker %s gave up opening a session after %s attempts",
+                    self.worker_id,
+                    attempts,
+                )
+                return None
             await asyncio.sleep(0.5)
         return None
 
     async def _open_session(self) -> WorkerSession:
-        session = WorkerSession(
-            manager=self.resources,
-            worker_id=self.worker_id,
-            heartbeat_interval=max(0.1, self.settings.lease_ttl / 3),
-        )
+        session = WorkerSession(worker_id=self.worker_id)
+        if self.downloader is not None:
+            self.downloader.cookies = session.cookies
         ctx = self._context(session)
         try:
-            await call_component_hook(self.spider.open_session, session, ctx=ctx)
-        except ResourceInvalid as exc:
-            session.invalidate(exc.outcome)
-            await session.release_all()
-            raise
+            await call_maybe_ctx(self.spider.open_session, ctx)
         except BaseException:
             await session.release_all()
             raise
@@ -277,24 +292,21 @@ class WorkerRuntime:
     async def _close_session(self, session: WorkerSession, reason: str) -> None:
         ctx = self._context(session)
         try:
-            await call_component_hook(
-                self.spider.close_session,
-                session,
-                reason,
-                ctx=ctx,
-            )
+            await call_with_ctx_reason(self.spider.close_session, ctx, reason)
         except Exception:
             logger.exception("spider.close_session failed")
         finally:
+            if self.downloader is not None:
+                self.downloader.cookies = None
             await session.release_all()
             await self.signals.send(SESSION_CLOSED, worker_id=self.worker_id, session=session)
 
-    def _context(self, session: WorkerSession) -> SpiderContext:
+    def _context(self, session: WorkerSession | None) -> SpiderContext:
         return SpiderContext(
             spider=self.spider,
             settings=self.settings,
             session=session,
-            resources=self.resources,
+            purser=self.purser,
             stats=self.stats,
             signals=self.signals,
             worker_id=self.worker_id,
@@ -344,7 +356,7 @@ class WorkerRuntime:
 
     async def _run_session(self, session: WorkerSession) -> None:
         ctx = self._context(session)
-        routes = await call_component_hook(self.spider.session_routes, session, ctx=ctx)
+        routes = await call_maybe_ctx(self.spider.session_routes, ctx)
         idle_since: float | None = None
 
         while not self._should_stop():
@@ -370,45 +382,48 @@ class WorkerRuntime:
             if kind == "request" and self.normalize_callbacks:
                 item = self._adopt_request(item)
             if kind == "task":
+                self._inflight_tasks[item.id] = item
                 try:
                     await self._process_task(item, ctx)
-                except ResourceInvalid as exc:
-                    session.invalidate(exc.outcome)
-                    self._session_close_reason = (
-                        f"session_invalidated:{exc.outcome.value}"
-                    )
-                    await self._retry_or_drop(item, exc, ctx)
+                except self._lease_lost as exc:
+                    self._invalidate_session(session, exc)
+                    await self.task_queue.nack(item, delay=0.0)
+                    logger.warning("task %s requeued after lease loss: %s", item.id, exc)
                     return
                 except Exception as exc:
                     await self._retry_or_drop(item, exc, ctx)
+                finally:
+                    self._inflight_tasks.pop(item.id, None)
                 continue
 
+            self._inflight_requests[item.id] = item
             try:
                 await self._process_request(item, ctx)
             except IgnoreRequest:
                 self.stats.inc("request_ignored")
                 await self.request_queue.ack(item)
-            except ResourceInvalid as exc:
-                session.invalidate(exc.outcome)
-                self._session_close_reason = (
-                    f"session_invalidated:{exc.outcome.value}"
+            except self._lease_lost as exc:
+                self._invalidate_session(session, exc)
+                await self.request_queue.nack(item, delay=0.0)
+                logger.warning(
+                    "request %s requeued after lease loss: %s", item.url, exc
                 )
-                await self._on_request_error(item, exc, ctx)
-                return
-            except ResourceUnavailable as exc:
-                self._session_close_reason = "request_resources_unavailable"
-                await self._on_request_resource_unavailable(item, exc)
                 return
             except Exception:
                 logger.exception("request %s callback failed", item.url)
                 raise
+            finally:
+                self._inflight_requests.pop(item.id, None)
+
+    def _invalidate_session(self, session: WorkerSession, exc: BaseException) -> None:
+        session.invalidate()
+        self._session_close_reason = f"lease_lost:{type(exc).__name__}"
 
     @staticmethod
     def _recycle_reason(session: WorkerSession) -> str | None:
-        if session.lease_lost:
-            return "lease_lost"
         if session.invalidated:
-            return f"session_invalidated:{session.outcome.value}"
+            outcome = getattr(session.outcome, "value", session.outcome)
+            return f"session_invalidated:{outcome}" if outcome else "session_invalidated"
         return None
 
     async def _process_task(self, task: Task, ctx: SpiderContext) -> None:
@@ -456,25 +471,46 @@ class WorkerRuntime:
         else:
             self.stats.inc("task_dropped")
             await self.task_queue.ack(task)
+            await self._notify_task_dropped(task, exc, ctx)
             logger.error(
-                "task %s dropped after retries",
+                "task %s dropped after retries: %s",
                 task.id,
+                exc,
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
+
+    async def _notify_task_dropped(
+        self,
+        task: Task,
+        exc: BaseException,
+        ctx: SpiderContext,
+    ) -> None:
+        try:
+            await maybe_await(self.spider.on_task_dropped(task, exc, ctx))
+        except Exception:
+            logger.exception("spider.on_task_dropped failed")
+        await self.signals.send(
+            TASK_DROPPED, task=task, exception=exc, worker_id=self.worker_id
+        )
 
     async def _process_request(self, request: Request, ctx: SpiderContext) -> None:
         self.stats.inc("request_received")
         await self.signals.send(REQUEST_RECEIVED, request=request, worker_id=self.worker_id)
-        request.meta.pop("pcrawl_resource_outcome", None)
-        if request.resources:
-            async with _RequestLeaseGroup(self, request, ctx.session, ctx):
-                await self._handle_request(request, ctx)
-        else:
-            await self._handle_request(request, ctx)
+        await self._handle_request(request, ctx)
 
     async def _handle_request(self, request: Request, ctx: SpiderContext) -> None:
         assert self.downloader_middlewares is not None
         assert self.downloader is not None
+
+        if (
+            self.robots is not None
+            and not bypasses_robots(request)
+            and not await self.robots.allowed(request.url)
+        ):
+            self.stats.inc("request_robotstxt_forbidden")
+            await self.request_queue.ack(request)
+            logger.info("robots.txt disallows %s", request.url)
+            return
 
         try:
             response = await self._download_with_middlewares(request, ctx)
@@ -486,8 +522,7 @@ class WorkerRuntime:
             self.stats.inc("request_ignored")
             await self.request_queue.ack(request)
             return
-        except ResourceInvalid as exc:
-            request.meta["pcrawl_resource_outcome"] = exc.outcome
+        except self._lease_lost:
             raise
         except Exception as exc:
             await self._on_request_error(request, exc, ctx)
@@ -496,6 +531,7 @@ class WorkerRuntime:
         if isinstance(response, Request):
             if not response.parent_task_id:
                 response.parent_task_id = request.parent_task_id
+            await self._await_request_room()
             if not await self.request_queue.put(response):
                 self.stats.inc("request_filtered")
             await self.request_queue.ack(request)
@@ -524,13 +560,12 @@ class WorkerRuntime:
             self.stats.inc("request_ignored")
             await self.request_queue.ack(request)
             return
-        except ResourceInvalid as exc:
-            request.meta["pcrawl_resource_outcome"] = exc.outcome
-            await self.request_queue.ack(request)
+        except self._lease_lost:
             raise
         except Exception as exc:
             await self.request_queue.ack(request)
             self.stats.inc("request_failed")
+            self._count_domain(request.url, "failed")
             await self.signals.send(
                 REQUEST_FAILED,
                 request=request,
@@ -543,9 +578,19 @@ class WorkerRuntime:
             logger.exception(
                 "request %s callback failed; result dropped", request.url
             )
+            self.stats.inc("request_dropped")
+            self._count_domain(request.url, "dropped")
+            failure = RequestFailure(
+                request=request,
+                exception=exc,
+                response=response,
+                retries=request.retries,
+            )
+            await self._notify_request_dropped(request, failure, ctx)
             return
 
         self.stats.inc("request_succeeded")
+        self._count_domain(request.url, "succeeded")
         await self.request_queue.ack(request)
         await self.signals.send(REQUEST_SUCCEEDED, request=request, worker_id=self.worker_id)
 
@@ -554,6 +599,34 @@ class WorkerRuntime:
             return
         level, msg, *args = logformatter_adapter(logkws)
         self.spider.logger.log(level, msg, *args)
+
+    def _count_domain(self, url: str, event: str) -> None:
+        host = urlsplit(url).netloc.lower()
+        if not host:
+            return
+        label = self._domains.get(host)
+        if label is None:
+            label = "other" if len(self._domains) >= 1000 else host
+            if label == host:
+                self._domains[host] = host
+        self.stats.inc(f"domain.{label}.{event}")
+
+    async def _notify_request_dropped(
+        self,
+        request: Request,
+        failure: RequestFailure,
+        ctx: SpiderContext,
+    ) -> None:
+        try:
+            await maybe_await(self.spider.on_request_dropped(request, failure, ctx))
+        except Exception:
+            logger.exception("spider.on_request_dropped failed")
+        await self.signals.send(
+            REQUEST_DROPPED,
+            request=request,
+            failure=failure,
+            worker_id=self.worker_id,
+        )
 
     def _retry_http_codes(self) -> set[int]:
         return {int(code) for code in self.settings.request_retry_http_codes}
@@ -585,11 +658,6 @@ class WorkerRuntime:
             else self.settings.request_max_retries
         )
         max_retries = max(0, max_retries)
-        if exc is not None:
-            request.meta.setdefault(
-                "pcrawl_resource_outcome",
-                ResourceOutcome.NETWORK_ERROR,
-            )
         failure = RequestFailure(
             request=request,
             exception=exc,
@@ -608,13 +676,16 @@ class WorkerRuntime:
             try:
                 results = await call_spider_callback(errback, failure, ctx)
                 await self._consume(results, ctx, parent_task_id=request.parent_task_id)
-            except CloseSpider as exc:
+            except CloseSpider as close_exc:
                 await self.request_queue.ack(request)
-                self.request_close(exc.reason)
+                self.request_close(close_exc.reason)
                 return
+            except self._lease_lost:
+                raise
             except Exception:
                 logger.exception("errback failed for request %s", request.url)
             self.stats.inc("request_failed")
+            self._count_domain(request.url, "failed")
             await self.request_queue.ack(request)
             return
 
@@ -623,50 +694,52 @@ class WorkerRuntime:
             delay = self._retry_delay(response)
             request.priority += self.settings.request_retry_priority_adjust
             self.stats.inc("request_retried")
+            self._count_domain(request.url, "retried")
             await self.request_queue.nack(request, delay=delay)
+            reason = exc if exc is not None else (
+                f"HTTP {response.status}" if response is not None else "unknown"
+            )
             logger.warning(
                 "request %s failed (retry %s/%s): %s",
                 request.url,
                 request.retries,
                 max_retries,
-                exc or f"HTTP {response.status}" if response is not None else exc,
+                reason,
             )
             return
 
         self.stats.inc("request_dropped")
+        self._count_domain(request.url, "dropped")
         await self.request_queue.ack(request)
         self._log(self.logformatter.dropped(request, exc, response, self.spider))
-
-    async def _on_request_resource_unavailable(
-        self,
-        request: Request,
-        exc: BaseException,
-    ) -> None:
-        attempts = int(request.meta.get("pcrawl_resource_retries", 0)) + 1
-        request.meta["pcrawl_resource_retries"] = attempts
-        max_retries = (
-            request.max_retries
-            if request.max_retries is not None
-            else self.settings.request_max_retries
-        )
-        max_retries = max(0, max_retries)
-        if attempts > max_retries:
-            self.stats.inc("request_dropped")
-            await self.request_queue.ack(request)
-            self._log(self.logformatter.dropped(request, exc, None, self.spider))
-            return
-        self.stats.inc("request_resource_retried")
         logger.warning(
-            "request %s could not acquire resources (attempt %s/%s): %s",
+            "request %s dropped after %s retries: %s",
             request.url,
-            attempts,
-            max_retries,
-            exc,
+            request.retries,
+            exc or (f"HTTP {response.status}" if response is not None else "unknown"),
         )
-        await self.request_queue.nack(
-            request,
-            delay=self.settings.request_retry_delay,
-        )
+        await self._notify_request_dropped(request, failure, ctx)
+
+    async def _await_request_room(self) -> None:
+        """Apply ``request_high_watermark`` before queueing new requests.
+
+        The valve only pauses while the claim count is advancing: a worker
+        that pauses is also a consumer, so if every worker pauses nothing
+        drains the queue and the crawl would stall. An unchanged claim count
+        means no sibling is making room, so production resumes.
+
+        With a single worker the producer is the only consumer, so the valve
+        is skipped outright.
+        """
+
+        watermark = self.settings.request_high_watermark
+        if watermark <= 0 or self.settings.workers <= 1:
+            return
+        while await self.request_queue.ready_size() >= watermark:
+            claims = await self.request_queue.claimed_count()
+            await asyncio.sleep(self.settings.claim_poll_interval)
+            if await self.request_queue.claimed_count() == claims:
+                return
 
     async def _consume(
         self,
@@ -682,6 +755,7 @@ class WorkerRuntime:
             elif isinstance(result, Request):
                 if not result.parent_task_id:
                     result.parent_task_id = parent_task_id
+                await self._await_request_room()
                 if not await self.request_queue.put(result):
                     self.stats.inc("request_filtered")
             elif isinstance(result, Item):
@@ -712,7 +786,7 @@ class WorkerRuntime:
 
         result = await self.downloader_middlewares.process_request(request, self.spider, ctx)
         if isinstance(result, Response):
-            response = result
+            response: Response | Request = result
         elif isinstance(result, Request):
             return result
         else:
@@ -732,4 +806,4 @@ class WorkerRuntime:
         processed = await self.downloader_middlewares.process_response(
             request, response, self.spider, ctx
         )
-        return processed
+        return cast("Response | Request", processed)

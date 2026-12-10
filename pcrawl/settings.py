@@ -9,7 +9,7 @@ from copy import copy as shallow_copy
 from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal
+from typing import Any
 
 from . import default_settings as _defaults
 from .exceptions import ConfigError
@@ -20,9 +20,8 @@ from .project import (
     settings_module_from_config,
 )
 
-QueueKind = Literal["memory", "redis"]
-QueueOrder = Literal["fifo", "priority"]
-PurserMode = Literal["auto", "off", "embedded", "local"]
+QueueOrder = _defaults.QueueOrder
+PurserMode = _defaults.PurserMode
 
 DEFAULT_CONFIG_FILE = CONFIG_FILE
 
@@ -35,24 +34,23 @@ _ALIASES = {
     "CONCURRENT_REQUESTS": "workers",
     "IDLE_TIMEOUT": "idle_timeout",
     "KEEP_ALIVE": "keep_alive",
-    "QUEUE_BACKEND": "queue_backend",
     "QUEUE_ORDER": "queue_order",
-    "REDIS_URL": "redis_url",
-    "REDIS_KEY": "redis_key",
-    "VISIBILITY_TIMEOUT": "visibility_timeout",
     "CLAIM_POLL_INTERVAL": "claim_poll_interval",
+    "INFLIGHT_TIMEOUT": "inflight_timeout",
     "MAX_RETRIES": "request_max_retries",
     "RETRY_TIMES": "request_max_retries",
     "RETRY_DELAY": "request_retry_delay",
     "TASK_MAX_RETRIES": "task_max_retries",
     "TASK_RETRY_DELAY": "task_retry_delay",
     "TASK_SEED_HIGH_WATERMARK": "task_seed_high_watermark",
+    "REQUEST_HIGH_WATERMARK": "request_high_watermark",
     "REQUEST_MAX_RETRIES": "request_max_retries",
     "REQUEST_RETRY_DELAY": "request_retry_delay",
     "REQUEST_RETRY_HTTP_CODES": "request_retry_http_codes",
     "REQUEST_RETRY_PRIORITY_ADJUST": "request_retry_priority_adjust",
     "REQUEST_RETRY_MAX_DELAY": "request_retry_max_delay",
     "REQUEST_DEDUP_TTL": "request_dedup_ttl",
+    "REQUEST_DEDUP_CAPACITY": "request_dedup_capacity",
     "RETRY_HTTP_CODES": "request_retry_http_codes",
     "RETRY_PRIORITY_ADJUST": "request_retry_priority_adjust",
     "RETRY_MAX_DELAY": "request_retry_max_delay",
@@ -74,18 +72,15 @@ _ALIASES = {
     "USER_AGENT": "user_agent",
     "TRUST_ENV": "trust_env",
     "SHUTDOWN_TIMEOUT": "shutdown_timeout",
+    "ROBOTSTXT_OBEY": "robotstxt_obey",
+    "ROBOTSTXT_CACHE_TTL": "robotstxt_cache_ttl",
     "DOWNLOADER_MIDDLEWARES": "downloader_middlewares",
+    "DOWNLOADER": "downloader",
     "SPIDER_MIDDLEWARES": "spider_middlewares",
     "SPIDER_MODULES": "spider_modules",
     "ITEM_PIPELINES": "item_pipelines",
     "PURSER_MODE": "purser_mode",
-    "PURSER_STORAGE": "purser_storage",
-    "PURSER_COORDINATION": "purser_coordination",
-    "PURSER_SQLITE_PATH": "purser_sqlite_path",
-    "PURSER_REDIS_URL": "purser_redis_url",
-    "PURSER_START_METHOD": "purser_start_method",
-    "RESOURCE_WAIT_TIMEOUT": "resource_wait_timeout",
-    "LEASE_TTL": "lease_ttl",
+    "RESOURCE_RETRIES": "resource_retries",
     "MP_START_METHOD": "mp_start_method",
     "PROCESS_STATS_INTERVAL": "process_stats_interval",
     "NEWSPIDER_MODULE": "newspider_module",
@@ -102,6 +97,17 @@ _ALIASES = {
     "LOG_INSTALL_ROOT_HANDLER": "log_install_root_handler",
     "LOG_FORMATTER": "log_formatter",
     "STATS_INTERVAL": "stats_interval",
+    "STATS_EXPORTERS": "stats_exporters",
+}
+
+# Removed in 0.3.0; rejected explicitly so stale projects fail loudly instead
+# of silently falling back to in-memory queues.
+_RETIRED_SETTINGS = {
+    "QUEUE_BACKEND": "the queue backend is chosen from the execution mode; "
+    "remove QUEUE_BACKEND",
+    "REDIS_URL": "Redis queues were removed in 0.3.0; remove REDIS_URL",
+    "REDIS_KEY": "Redis queues were removed in 0.3.0; remove REDIS_KEY",
+    "VISIBILITY_TIMEOUT": "use INFLIGHT_TIMEOUT instead of VISIBILITY_TIMEOUT",
 }
 
 _MISSING = object()
@@ -181,22 +187,21 @@ class Settings:
     idle_timeout: float = _defaults.IDLE_TIMEOUT
     keep_alive: bool = _defaults.KEEP_ALIVE
 
-    queue_backend: QueueKind = _defaults.QUEUE_BACKEND
     queue_order: QueueOrder = _defaults.QUEUE_ORDER
-    redis_url: str = _defaults.REDIS_URL
-    redis_key: str = _defaults.REDIS_KEY
-    visibility_timeout: float = _defaults.VISIBILITY_TIMEOUT
     claim_poll_interval: float = _defaults.CLAIM_POLL_INTERVAL
+    inflight_timeout: float = _defaults.INFLIGHT_TIMEOUT
 
     task_max_retries: int = _defaults.TASK_MAX_RETRIES
     task_retry_delay: float = _defaults.TASK_RETRY_DELAY
     task_seed_high_watermark: int = _defaults.TASK_SEED_HIGH_WATERMARK
+    request_high_watermark: int = _defaults.REQUEST_HIGH_WATERMARK
     request_max_retries: int = _defaults.REQUEST_MAX_RETRIES
     request_retry_delay: float = _defaults.REQUEST_RETRY_DELAY
     request_retry_http_codes: tuple[int, ...] = _defaults.REQUEST_RETRY_HTTP_CODES
     request_retry_priority_adjust: int = _defaults.REQUEST_RETRY_PRIORITY_ADJUST
     request_retry_max_delay: float = _defaults.REQUEST_RETRY_MAX_DELAY
     request_dedup_ttl: float = _defaults.REQUEST_DEDUP_TTL
+    request_dedup_capacity: int = _defaults.REQUEST_DEDUP_CAPACITY
     download_timeout: float = _defaults.DOWNLOAD_TIMEOUT
     download_delay: float = _defaults.DOWNLOAD_DELAY
     randomize_download_delay: bool = _defaults.RANDOMIZE_DOWNLOAD_DELAY
@@ -209,6 +214,8 @@ class Settings:
     trust_env: bool = _defaults.TRUST_ENV
     shutdown_timeout: float = _defaults.SHUTDOWN_TIMEOUT
     worker_restart_limit: int = _defaults.WORKER_RESTART_LIMIT
+    robotstxt_obey: bool = _defaults.ROBOTSTXT_OBEY
+    robotstxt_cache_ttl: float = _defaults.ROBOTSTXT_CACHE_TTL
 
     feed_output: str | None = _defaults.FEED_OUTPUT
     feed_format: str | None = _defaults.FEED_FORMAT
@@ -217,19 +224,14 @@ class Settings:
     feed_temp_dir: str | None = _defaults.FEED_TEMP_DIR
 
     downloader_middlewares: Any = _defaults.DOWNLOADER_MIDDLEWARES
+    downloader: Any = _defaults.DOWNLOADER
     spider_middlewares: Any = _defaults.SPIDER_MIDDLEWARES
     item_pipelines: Any = _defaults.ITEM_PIPELINES
     spider_modules: Any = _defaults.SPIDER_MODULES
     newspider_module: str | None = _defaults.NEWSPIDER_MODULE
 
     purser_mode: PurserMode = _defaults.PURSER_MODE
-    purser_storage: str = _defaults.PURSER_STORAGE
-    purser_coordination: str = _defaults.PURSER_COORDINATION
-    purser_sqlite_path: str | None = _defaults.PURSER_SQLITE_PATH
-    purser_redis_url: str | None = _defaults.PURSER_REDIS_URL
-    purser_start_method: str = _defaults.PURSER_START_METHOD
-    resource_wait_timeout: float = _defaults.RESOURCE_WAIT_TIMEOUT
-    lease_ttl: float = _defaults.LEASE_TTL
+    resource_retries: int = _defaults.RESOURCE_RETRIES
 
     mp_start_method: str = _defaults.MP_START_METHOD
     process_stats_interval: float = _defaults.PROCESS_STATS_INTERVAL
@@ -249,6 +251,7 @@ class Settings:
     log_install_root_handler: bool = _defaults.LOG_INSTALL_ROOT_HANDLER
     log_formatter: str = _defaults.LOG_FORMATTER
     stats_interval: float = _defaults.STATS_INTERVAL
+    stats_exporters: Any = _defaults.STATS_EXPORTERS
 
     _extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     _explicit: set[str] = field(default_factory=set, repr=False, compare=False)
@@ -316,7 +319,7 @@ class Settings:
             return dict(json.loads(value))
         raise TypeError(f"setting {name!r} is not a mapping")
 
-    def set(self, name: str, value: Any) -> "Settings":
+    def set(self, name: str, value: Any) -> Settings:
         key = _normalize_key(name)
         if key in _field_names():
             setattr(self, key, value)
@@ -326,7 +329,7 @@ class Settings:
         self._explicit.add(key)
         return self
 
-    def update(self, values: Mapping[str, Any] | "Settings" | None = None, **kwargs: Any) -> "Settings":
+    def update(self, values: Mapping[str, Any] | Settings | None = None, **kwargs: Any) -> Settings:
         if values is not None:
             source = values.to_dict() if isinstance(values, Settings) else values
             for key, value in dict(source).items():
@@ -342,18 +345,18 @@ class Settings:
             return default
         return value
 
-    def setdict(self, values: Mapping[str, Any]) -> "Settings":
+    def setdict(self, values: Mapping[str, Any]) -> Settings:
         return self.update(values)
 
-    def setmodule(self, module: str | ModuleType) -> "Settings":
+    def setmodule(self, module: str | ModuleType) -> Settings:
         return self.update(_module_values(module))
 
     def merge(
         self,
-        source: Mapping[str, Any] | "Settings" | None,
+        source: Mapping[str, Any] | Settings | None,
         *,
         label: str = "settings",
-    ) -> "Settings":
+    ) -> Settings:
         """Overlay a mapping or another ``Settings`` object on top of this one."""
 
         if source is None:
@@ -385,10 +388,10 @@ class Settings:
         for key in self.keys():
             yield key, self.get(key)
 
-    def copy(self) -> "Settings":
+    def copy(self) -> Settings:
         return self.replace()
 
-    def replace(self, **changes: Any) -> "Settings":
+    def replace(self, **changes: Any) -> Settings:
         new = shallow_copy(self)
         object.__setattr__(new, "_extra", dict(self._extra))
         object.__setattr__(new, "_explicit", set(self._explicit))
@@ -425,18 +428,24 @@ class Settings:
                 "(Spider/AsyncSpider/MultiThreadSpider/MultiProcessSpider); "
                 "remove MODE/mode from settings"
             )
-        if self.queue_backend not in ("memory", "redis"):
-            raise ConfigError(f"unknown queue_backend: {self.queue_backend!r}")
+        for key in self._extra:
+            retired = _RETIRED_SETTINGS.get(str(key).upper())
+            if retired is not None:
+                raise ConfigError(retired)
         if self.queue_order not in ("fifo", "priority"):
             raise ConfigError(f"unknown queue_order: {self.queue_order!r}")
         if self.purser_mode not in ("auto", "off", "embedded", "local"):
             raise ConfigError(f"unknown purser_mode: {self.purser_mode!r}")
+        if self.resource_retries < 0:
+            raise ConfigError("resource_retries must be >= 0")
         if self.workers < 1:
             raise ConfigError("workers must be >= 1")
         if self.task_max_retries < 0:
             raise ConfigError("task_max_retries must be >= 0")
         if self.task_seed_high_watermark < 0:
             raise ConfigError("task_seed_high_watermark must be >= 0")
+        if self.request_high_watermark < 0:
+            raise ConfigError("request_high_watermark must be >= 0")
         if self.request_max_retries < 0:
             raise ConfigError("request_max_retries must be >= 0")
         if self.request_retry_delay < 0:
@@ -447,6 +456,10 @@ class Settings:
             )
         if self.request_dedup_ttl < 0:
             raise ConfigError("request_dedup_ttl must be >= 0")
+        if self.request_dedup_capacity < 0:
+            raise ConfigError("request_dedup_capacity must be >= 0")
+        if self.inflight_timeout <= 0:
+            raise ConfigError("inflight_timeout must be > 0")
         if self.download_delay < 0:
             raise ConfigError("download_delay must be >= 0")
         if self.concurrent_requests_per_domain < 0:
@@ -459,6 +472,8 @@ class Settings:
             )
         if self.worker_restart_limit < 0:
             raise ConfigError("worker_restart_limit must be >= 0")
+        if self.robotstxt_cache_ttl < 0:
+            raise ConfigError("robotstxt_cache_ttl must be >= 0")
         if self.process_stats_interval <= 0:
             raise ConfigError("process_stats_interval must be > 0")
         if not str(self.feed_encoding).strip():
@@ -468,7 +483,7 @@ class Settings:
             raise ConfigError("stats_interval must be >= 0")
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Settings":
+    def from_dict(cls, data: Mapping[str, Any]) -> Settings:
         return cls(**dict(data))
 
     @classmethod
@@ -476,8 +491,8 @@ class Settings:
         cls,
         module: str | ModuleType,
         *,
-        base: "Settings | None" = None,
-    ) -> "Settings":
+        base: Settings | None = None,
+    ) -> Settings:
         settings = base.copy() if isinstance(base, Settings) else cls()
         settings.update(_module_values(module))
         return settings
@@ -487,12 +502,12 @@ class Settings:
         cls,
         settings_module: str | ModuleType | None = None,
         *,
-        overrides: Mapping[str, Any] | "Settings" | None = None,
-        base: "Settings | None" = None,
+        overrides: Mapping[str, Any] | Settings | None = None,
+        base: Settings | None = None,
         use_env: bool = True,
         config_file: str | os.PathLike[str] | None = DEFAULT_CONFIG_FILE,
         search_parents: bool = True,
-    ) -> "Settings":
+    ) -> Settings:
         """Load defaults, project settings, then explicit overrides.
 
         Project settings come from ``settings_module``, else

@@ -4,13 +4,10 @@ import asyncio
 import multiprocessing
 import time
 
-import pytest
-
 from pcrawl import (
     MemoryRequestQueue,
     MemoryTaskQueue,
     Request,
-    Settings,
     SharedMemoryRequestQueue,
     SharedMemoryTaskQueue,
     Task,
@@ -117,61 +114,268 @@ def test_shared_memory_request_queue_delayed_nack():
     asyncio.run(scenario())
 
 
-def _fake_redis(monkeypatch):
-    pytest.importorskip("fakeredis")
-    import redis.asyncio as redis_async
-    from fakeredis.aioredis import FakeRedis
-
-    fake = FakeRedis(decode_responses=True)
-    monkeypatch.setattr(
-        redis_async.Redis,
-        "from_url",
-        classmethod(lambda cls, url, decode_responses=True: fake),
+def _shared_task_queue(manager, *, inflight_timeout: float = 0.0):
+    return SharedMemoryTaskQueue(
+        manager.list(),
+        manager.Lock(),
+        delayed=manager.list(),
+        processing=manager.dict(),
+        deadline=manager.dict(),
+        inflight_timeout=inflight_timeout,
     )
-    return fake
 
 
-def test_redis_request_queue_dedup_is_atomic_and_expires(monkeypatch):
-    from pcrawl import RedisRequestQueue
+def _shared_request_queue(manager, *, inflight_timeout: float = 0.0):
+    return SharedMemoryRequestQueue(
+        manager.list(),
+        manager.Lock(),
+        manager.dict(),
+        delayed=manager.list(),
+        processing=manager.dict(),
+        deadline=manager.dict(),
+        inflight_timeout=inflight_timeout,
+    )
 
-    _fake_redis(monkeypatch)
 
+def test_shared_memory_task_queue_requeues_after_inflight_timeout():
     async def scenario():
-        settings = Settings(
-            queue_backend="redis",
-            request_dedup_ttl=0.05,
-            claim_poll_interval=0.001,
-        )
-        queue = RedisRequestQueue(settings)
-        assert await queue.put(Request("http://example.com/a")) is True
-        assert await queue.put(Request("http://example.com/a")) is False
-        await asyncio.sleep(0.08)
-        assert await queue.put(Request("http://example.com/a")) is True
-        await queue.close()
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = _shared_task_queue(manager, inflight_timeout=0.15)
+            await queue.put(Task(payload={"n": 1}))
+            first = await queue.claim(timeout=0.01)
+            assert first is not None
+            await asyncio.sleep(0.05)
+            assert await queue.claim(timeout=0.01) is None
+
+            await asyncio.sleep(0.25)
+            second = await queue.claim(timeout=0.1)
+            assert second is not None and second.id == first.id
+            await queue.ack(second)
+            assert await queue.size() == 0
+        finally:
+            manager.shutdown()
 
     asyncio.run(scenario())
 
 
-def test_redis_task_queue_delayed_nack_requeues(monkeypatch):
-    from pcrawl import RedisTaskQueue
-
-    _fake_redis(monkeypatch)
-
+def test_shared_memory_heartbeat_extends_inflight_deadline():
     async def scenario():
-        settings = Settings(
-            queue_backend="redis",
-            claim_poll_interval=0.005,
-            visibility_timeout=1.0,
-        )
-        queue = RedisTaskQueue(settings)
-        await queue.put(Task(payload={"n": 1}))
-        task = await queue.claim(timeout=0.1)
-        assert task is not None
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = _shared_task_queue(manager, inflight_timeout=0.4)
+            await queue.put(Task(payload={"n": 1}))
+            first = await queue.claim(timeout=0.01)
+            assert first is not None
 
-        await queue.nack(task, delay=0.05)
-        assert await queue.claim(timeout=0.01) is None
-        retried = await queue.claim(timeout=1.0)
-        assert retried is not None and retried.id == task.id
-        await queue.close()
+            await asyncio.sleep(0.2)
+            await queue.heartbeat([first.id])
+            await asyncio.sleep(0.3)
+            assert await queue.claim(timeout=0.01) is None
+
+            await asyncio.sleep(0.35)
+            second = await queue.claim(timeout=0.1)
+            assert second is not None and second.id == first.id
+        finally:
+            manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_shared_memory_request_queue_requeues_after_inflight_timeout():
+    async def scenario():
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = _shared_request_queue(manager, inflight_timeout=0.15)
+            assert await queue.put(Request("http://example.com/a")) is True
+            first = await queue.claim(timeout=0.01)
+            assert first is not None
+
+            await asyncio.sleep(0.25)
+            second = await queue.claim(timeout=0.1)
+            assert second is not None and second.id == first.id
+            await queue.ack(second)
+            assert await queue.size() == 0
+        finally:
+            manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_shared_memory_nack_returns_claimed_item_immediately():
+    async def scenario():
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = _shared_task_queue(manager, inflight_timeout=60.0)
+            await queue.put(Task(payload={"n": 1}))
+            first = await queue.claim(timeout=0.01)
+            await queue.nack(first)
+            second = await queue.claim(timeout=0.1)
+            assert second is not None and second.id == first.id
+        finally:
+            manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_shared_memory_task_queue_requeues_claims_of_dead_owner():
+    async def scenario():
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = _shared_task_queue(manager, inflight_timeout=60.0)
+            queue.bind_owner("worker-a")
+            await queue.put(Task(payload={"n": 1}))
+            first = await queue.claim(timeout=0.01)
+            assert first is not None
+
+            assert await queue.requeue_owner("worker-b") == 0
+            assert await queue.size() == 1
+
+            assert await queue.requeue_owner("worker-a") == 1
+            second = await queue.claim(timeout=0.1)
+            assert second is not None and second.id == first.id
+            await queue.ack(second)
+            assert await queue.size() == 0
+        finally:
+            manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_shared_memory_request_queue_requeues_claims_of_dead_owner():
+    async def scenario():
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = _shared_request_queue(manager, inflight_timeout=60.0)
+            queue.bind_owner("worker-a")
+            assert await queue.put(Request("http://example.com/a")) is True
+            first = await queue.claim(timeout=0.01)
+            assert first is not None
+
+            assert await queue.requeue_owner("worker-b") == 0
+            assert await queue.size() == 1
+
+            assert await queue.requeue_owner("worker-a") == 1
+            second = await queue.claim(timeout=0.1)
+            assert second is not None and second.id == first.id
+            await queue.ack(second)
+            assert await queue.size() == 0
+        finally:
+            manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_memory_request_dedup_expires():
+    async def scenario():
+        queue = MemoryRequestQueue(dedup_ttl=0.05)
+        assert await queue.put(Request("http://example.com/a")) is True
+        assert await queue.put(Request("http://example.com/a")) is False
+        await asyncio.sleep(0.08)
+        assert await queue.put(Request("http://example.com/a")) is True
+
+    asyncio.run(scenario())
+
+
+def test_memory_request_dedup_capacity_evicts_oldest():
+    async def scenario():
+        queue = MemoryRequestQueue(dedup_ttl=0, dedup_capacity=2)
+        assert await queue.put(Request("http://example.com/a")) is True
+        assert await queue.put(Request("http://example.com/b")) is True
+        assert await queue.put(Request("http://example.com/a")) is False
+        assert await queue.put(Request("http://example.com/c")) is True
+        assert await queue.put(Request("http://example.com/a")) is True
+
+    asyncio.run(scenario())
+
+
+def test_priority_queue_keeps_fifo_among_equal_priorities():
+    async def scenario():
+        queue = MemoryTaskQueue(order="priority")
+        for n in range(1, 4):
+            await queue.put(Task(payload={"n": n}, priority=5))
+        await queue.put(Task(payload={"n": 4}, priority=9))
+        order = [(await queue.claim()).payload["n"] for _ in range(4)]
+        assert order == [4, 1, 2, 3]
+
+    asyncio.run(scenario())
+
+
+def test_priority_queue_nack_delay_reinserts_by_priority():
+    async def scenario():
+        queue = MemoryTaskQueue(order="priority")
+        await queue.put(Task(payload={"n": 1}, priority=1))
+        low = await queue.claim()
+        await queue.put(Task(payload={"n": 2}, priority=7))
+        await queue.nack(low, delay=0.05)
+        first = await queue.claim(timeout=0.5)
+        second = await queue.claim(timeout=0.5)
+        assert first.payload["n"] == 2
+        assert second.payload["n"] == 1
+
+    asyncio.run(scenario())
+
+
+def test_shared_memory_priority_queue_claims_in_priority_order():
+    async def scenario():
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = SharedMemoryTaskQueue(
+                manager.list(),
+                manager.Lock(),
+                order="priority",
+                delayed=manager.list(),
+                processing=manager.dict(),
+                deadline=manager.dict(),
+            )
+            for n, priority in ((1, 2), (2, 5), (3, 5), (4, 9)):
+                await queue.put(Task(payload={"n": n}, priority=priority))
+            order = [(await queue.claim()).payload["n"] for _ in range(4)]
+            assert order == [4, 2, 3, 1]
+        finally:
+            manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_memory_request_ready_size_excludes_claimed_work():
+    async def scenario():
+        queue = MemoryRequestQueue(poll_interval=0.001)
+        assert await queue.put(Request("http://example.com/a")) is True
+        assert await queue.put(Request("http://example.com/b")) is True
+        claimed = await queue.claim(timeout=0.01)
+        assert claimed is not None
+        # Memory queues hold no processing table: a claim leaves the queue.
+        assert await queue.ready_size() == 1
+        assert await queue.size() == 1
+        assert await queue.claimed_count() == 1
+        await queue.ack(claimed)
+        assert await queue.claimed_count() == 1
+
+    asyncio.run(scenario())
+
+
+def test_shared_memory_request_ready_size_excludes_claimed_work():
+    async def scenario():
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = _shared_request_queue(manager, inflight_timeout=60.0)
+            assert await queue.put(Request("http://example.com/a")) is True
+            assert await queue.put(Request("http://example.com/b")) is True
+            claimed = await queue.claim(timeout=0.01)
+            assert claimed is not None
+            assert await queue.ready_size() == 1
+            assert await queue.size() == 2
+            assert await queue.claimed_count() == 1
+        finally:
+            manager.shutdown()
 
     asyncio.run(scenario())

@@ -5,53 +5,55 @@ import logging
 import multiprocessing
 import os
 import shutil
+import signal
 import tempfile
 import threading
 import time
 from collections.abc import Mapping
 from contextlib import suppress
 from queue import Empty
-from types import ModuleType, SimpleNamespace
-from typing import Any
+from types import ModuleType
+from typing import Any, cast
 
-from .downloader import DomainThrottle
-from .exceptions import CloseSpider, ConfigError, WorkerError
+from .exceptions import CloseSpider, ConfigError, ResourceUnavailable, WorkerError
 from .http import Request
 from .item import Item
 from .log import LogCounterHandler, configure_logging, log_stats
+from .purser_support import (
+    PurserHandoff,
+    close_worker_purser,
+    handoff_from,
+    validate_purser,
+)
 from .queue import (
     MemoryTaskQueue,
-    RedisRequestQueue,
-    RedisTaskQueue,
     RequestQueue,
     SharedMemoryRequestQueue,
     SharedMemoryTaskQueue,
     TaskQueue,
     make_request_queue,
-    redis_request_queue_config,
-    redis_task_queue_config,
     request_queue_from_config,
     shared_request_queue_config,
     shared_task_queue_config,
     task_queue_from_config,
-)
-from .resources import (
-    PurserRuntime,
-    ResourceManager,
-    WorkerSession,
-    make_backend,
-    resource_type_paths,
+    worker_owner,
 )
 from .runtime import WorkerRuntime
 from .settings import Settings
 from .signals import SPIDER_CLOSED, SPIDER_OPENED, SignalManager
-from .spider import ExecutionMode, ResourceContext, Spider, SpiderContext
+from .spider import ExecutionMode, Spider, SpiderContext
 from .stats import Stats
 from .task import Task
+from .throttle import (
+    InLoopThrottle,
+    ThreadThrottleProxy,
+    process_throttle_config,
+    process_throttle_from_config,
+)
 from .utils import (
     accepts_no_required_args,
+    build_components,
     call_maybe_ctx,
-    call_with_context,
     iter_results,
     load_object,
     maybe_await,
@@ -91,16 +93,18 @@ class CrawlerEngine:
         self.request_queue = request_queue
         self.signals = signals or SignalManager()
         self.stats = stats or Stats()
-        self.resources: ResourceManager | None = None
-        self.purser_runtime: PurserRuntime | None = None
+        self.purser: Any = None
         self._manager: Any = None
         self._task_queue: TaskQueue | None = None
         self._request_queue: RequestQueue | None = None
-        self._resource_type_paths: dict[str, str] = {}
+        self._purser_handoff: PurserHandoff | None = None
         self._run_stop: Any = None
         self._seeding_done: Any = None
         self._feed_root: str | None = None
-        self._throttle: DomainThrottle | None = None
+        self._throttle: InLoopThrottle | None = None
+        self._exporters: list[Any] = []
+        self._signal_handlers: list[tuple[int, Any]] = []
+        self._signal_seen: int | None = None
 
     def _resolve_settings(
         self,
@@ -127,7 +131,7 @@ class CrawlerEngine:
                 f"{self.spider_cls.__name__}.execution_mode must be one of "
                 "'inline', 'async', 'thread' or 'process'; got {mode!r}"
             )
-        return mode
+        return cast("ExecutionMode", mode)
 
     def _validate_seed_mix(self) -> None:
         start_requests = self.spider.start_requests
@@ -186,6 +190,9 @@ class CrawlerEngine:
         seed_task: asyncio.Task[None] | None = None
         self._run_stop = self._make_event()
         self._seeding_done = self._make_event()
+        self._signal_seen = None
+        self._install_signal_handlers()
+        self._exporters = self._build_exporters()
         try:
             try:
                 await self._start_resources()
@@ -229,12 +236,24 @@ class CrawlerEngine:
                     )
                 if run_reason is not None:
                     close_reason = run_reason
+                elif self._signal_seen is not None:
+                    close_reason = "shutdown"
                 seed_error = await self._finish_seed(seed_task)
                 seed_task = None
                 if isinstance(seed_error, CloseSpider):
                     close_reason = seed_error.reason
                 elif seed_error is not None:
                     raise seed_error
+                elif close_reason == "finished":
+                    pending = (
+                        await self._task_queue.size()
+                        + await self._request_queue.size()
+                    )
+                    if pending:
+                        raise ResourceUnavailable(
+                            f"crawl ended with {pending} item(s) still queued; "
+                            "workers could not open sessions or the pool ran dry"
+                        )
             except CloseSpider as exc:
                 close_reason = exc.reason
             except BaseException:
@@ -243,6 +262,11 @@ class CrawlerEngine:
             finally:
                 await _cancel_task(stats_task)
                 await _cancel_task(seed_task)
+                # Documented contract: close_spider runs before the queues and
+                # the purser are torn down.
+                if spider_opened:
+                    await self._call_close_spider(close_reason)
+                await self._final_export()
                 if self._request_queue is not None:
                     await self._request_queue.close()
                     self._request_queue = None
@@ -252,11 +276,10 @@ class CrawlerEngine:
                 await self._close_resources()
                 if feed_ready:
                     self._merge_feed()
-                if spider_opened:
-                    await self._call_close_spider(close_reason)
                 await self.signals.send(SPIDER_CLOSED, spider=self.spider, stats=self.stats)
             return self.stats.snapshot()
         finally:
+            self._restore_signal_handlers()
             if handler is not None:
                 logging.getLogger().removeHandler(handler)
                 handler.close()
@@ -267,17 +290,106 @@ class CrawlerEngine:
             return ctx.Event()
         return threading.Event()
 
+    def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        handlers: list[tuple[int, Any]] = []
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                previous = signal.getsignal(signum)
+                signal.signal(signum, self._handle_stop_signal)
+            except (ValueError, OSError):  # pragma: no cover - platform specific
+                continue
+            handlers.append((signum, previous))
+        self._signal_handlers = handlers
+
+    def _restore_signal_handlers(self) -> None:
+        handlers, self._signal_handlers = self._signal_handlers, []
+        for signum, previous in handlers:
+            with suppress(ValueError, OSError):
+                signal.signal(signum, previous)
+
+    def _handle_stop_signal(self, signum: int, frame: Any) -> None:
+        self._signal_seen = signum
+        logger.info("received signal %s; shutting down gracefully", signum)
+        if self._run_stop is not None:
+            self._run_stop.set()
+
+    def _build_exporters(self) -> list[Any]:
+        values = self.settings.stats_exporters
+        if not values:
+            return []
+        exporters = build_components(values, self.settings)
+        for exporter in exporters:
+            if not hasattr(exporter, "export"):
+                raise ConfigError(
+                    "STATS_EXPORTERS entries must define export(stats); "
+                    f"got {exporter!r}"
+                )
+        return exporters
+
     def _start_stats_task(self) -> asyncio.Task[None] | None:
-        if self.mode == "process":
-            return None
-        if not self.settings.getbool("LOG_ENABLED"):
-            return None
         interval = float(self.settings.stats_interval or 0)
         if interval <= 0:
             return None
-        return asyncio.create_task(
-            _log_stats_periodically(interval, self.stats, self.spider)
-        )
+        return asyncio.create_task(self._stats_loop(interval))
+
+    async def _stats_loop(self, interval: float) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            await self._sample_once()
+
+    async def _sample_once(self) -> None:
+        await self._sample_pools()
+        await self._sample_queues()
+        await self._export_stats()
+        if self.settings.getbool("LOG_ENABLED"):
+            log_stats(self.stats, self.spider)
+
+    async def _final_export(self) -> None:
+        await self._sample_pools()
+        await self._sample_queues()
+        await self._export_stats()
+
+    async def _sample_queues(self) -> None:
+        if self._request_queue is not None:
+            self.stats.set(
+                "queue.request.ready", await self._request_queue.ready_size()
+            )
+
+    async def _sample_pools(self) -> None:
+        if self.purser is None:
+            return
+        pools = getattr(self.purser, "pools", None)
+        if not pools:
+            return
+        for name, pool in list(pools.items()):
+            try:
+                info = await maybe_await(pool.stats())
+            except Exception:
+                logger.debug("failed to sample pool %s", name, exc_info=True)
+                continue
+            prefix = f"pool.{name}."
+            for key in ("total", "open", "active_leases", "waiting", "avg_health"):
+                if key in info:
+                    self.stats.set(f"{prefix}{key}", info[key])
+            for state, count in (info.get("counts") or {}).items():
+                self.stats.set(f"{prefix}counts.{state}", count)
+
+    async def _export_stats(self) -> None:
+        if not self._exporters:
+            return
+        snapshot = self.stats.snapshot()
+        for exporter in self._exporters:
+            try:
+                await maybe_await(exporter.export(snapshot))
+            except Exception:
+                logger.exception(
+                    "stats exporter %s failed", type(exporter).__name__
+                )
 
     async def _call_open_spider(self) -> None:
         await maybe_await(self.spider.open_spider())
@@ -289,76 +401,97 @@ class CrawlerEngine:
             logger.exception("spider.close_spider failed")
 
     async def _start_resources(self) -> None:
-        ctx = ResourceContext(spider=self.spider, settings=self.settings, mode=self.mode)
         legacy = getattr(self.spider, "resources", None)
         if legacy:
             raise ConfigError(
-                "Spider.resources has been removed; declare pools inside "
-                "start_resources(purser_runtime) with "
-                "purser_runtime.create_pool(...)"
+                "Spider.resources has been removed; construct pools inside "
+                "start_resources(*, mode) and return the purser instance"
             )
 
-        runtime = PurserRuntime(self.settings, self.mode)
-        self.purser_runtime = runtime
         hook = getattr(self.spider, "start_resources", None)
+        purser = None
         if hook is not None:
-            result = await call_with_context(hook, runtime, ctx)
-            if result is not None:
-                raise ConfigError(
-                    "start_resources must not return a value; use the "
-                    "purser_runtime argument to register adapters, create pools "
-                    "and import records"
-                )
+            purser = await maybe_await(hook(mode=self.mode))
 
-        await runtime.start()
-        self._resource_type_paths = resource_type_paths(runtime.adapters)
-        self.resources = ResourceManager(runtime.backend, self.settings)
-        await self.resources.start()
+        if purser is None:
+            if self.settings.purser_mode in ("embedded", "local"):
+                raise ConfigError(
+                    f"purser_mode={self.settings.purser_mode!r} requires "
+                    "start_resources to return a purser instance"
+                )
+            return
+
+        validate_purser(
+            purser,
+            mode=self.mode,
+            purser_mode=self.settings.purser_mode,
+        )
+        if not purser.started:
+            await maybe_await(purser.start())
+        self.purser = purser
+        self._purser_handoff = handoff_from(purser)
 
     async def _close_resources(self) -> None:
-        if self.resources is not None:
+        if self.purser is not None and self._purser_handoff is not None:
             try:
-                await self.resources.close()
-            finally:
-                self.resources = None
+                await close_worker_purser(sync=self._purser_handoff.sync)
+            except Exception:
+                logger.exception("failed to close purser worker handles")
         if self._manager is not None:
             self._manager.shutdown()
             self._manager = None
-        if self.purser_runtime is not None:
-            await self.purser_runtime.close()
-            self.purser_runtime = None
+        if self.purser is not None:
+            purser, self.purser = self.purser, None
+            self._purser_handoff = None
+            try:
+                await maybe_await(purser.close())
+            except Exception:
+                logger.exception("purser.close() failed")
+
+    def _ensure_manager(self) -> Any:
+        if self._manager is None:
+            ctx = multiprocessing.get_context(self.settings.mp_start_method)
+            self._manager = ctx.Manager()
+        return self._manager
 
     def _build_task_queue(self) -> TaskQueue:
         if self.task_queue is not None:
             return self.task_queue
-        if self.mode == "process" and self.settings.queue_backend == "memory":
-            ctx = multiprocessing.get_context(self.settings.mp_start_method)
-            if self._manager is None:
-                self._manager = ctx.Manager()
+        if self.mode == "process":
+            manager = self._ensure_manager()
             return SharedMemoryTaskQueue(
-                self._manager.list(),
-                self._manager.Lock(),
+                manager.list(),
+                manager.Lock(),
                 order=self.settings.queue_order,
-                delayed=self._manager.list(),
+                delayed=manager.list(),
+                processing=manager.dict(),
+                deadline=manager.dict(),
+                owners=manager.dict(),
+                inflight_timeout=self.settings.inflight_timeout,
             )
-        return _make_task_queue(self.settings)
+        return MemoryTaskQueue(
+            poll_interval=min(0.05, self.settings.claim_poll_interval),
+            order=self.settings.queue_order,
+        )
 
     def _build_request_queue(self) -> RequestQueue:
         if self.request_queue is not None:
             return self.request_queue
         if self.mode == "process":
-            if self.settings.queue_backend == "redis":
-                return RedisRequestQueue(self.settings)
-            ctx = multiprocessing.get_context(self.settings.mp_start_method)
-            if self._manager is None:
-                self._manager = ctx.Manager()
+            manager = self._ensure_manager()
             return SharedMemoryRequestQueue(
-                self._manager.list(),
-                self._manager.Lock(),
-                self._manager.dict(),
+                manager.list(),
+                manager.Lock(),
+                manager.dict(),
                 order=self.settings.queue_order,
                 dedup_ttl=self.settings.request_dedup_ttl,
-                delayed=self._manager.list(),
+                dedup_capacity=self.settings.request_dedup_capacity,
+                delayed=manager.list(),
+                processing=manager.dict(),
+                deadline=manager.dict(),
+                owners=manager.dict(),
+                claims=manager.list([0]),
+                inflight_timeout=self.settings.inflight_timeout,
             )
         return make_request_queue(self.settings)
 
@@ -385,24 +518,17 @@ class CrawlerEngine:
         seeding_done: Any,
         stop_event: Any,
     ) -> None:
-        if self.resources is None:
-            raise ConfigError("resource manager was not initialized")
         if self._uses_seeded_requests():
             # The zero-argument override already seeded ``start_requests``;
             # tasks from ``start_urls``/``start_tasks`` would re-run it.
             seeding_done.set()
             return
 
-        seed_session = WorkerSession(
-            manager=self.resources,
-            worker_id="seed",
-            heartbeat_interval=max(0.1, self.settings.lease_ttl / 3),
-        )
         ctx = SpiderContext(
             spider=self.spider,
             settings=self.settings,
-            session=seed_session,
-            resources=self.resources,
+            session=None,
+            purser=self.purser,
             stats=self.stats,
             signals=self.signals,
             worker_id="seed",
@@ -440,7 +566,6 @@ class CrawlerEngine:
             stop_event.set()
             raise
         finally:
-            await seed_session.release_all()
             seeding_done.set()
 
     async def _finish_seed(self, task: asyncio.Task[None] | None) -> BaseException | None:
@@ -486,22 +611,19 @@ class CrawlerEngine:
         task_queue: TaskQueue,
         request_queue: RequestQueue,
     ) -> str | None:
-        if self.resources is None:
-            raise ConfigError("resource manager was not initialized")
         if self.mode == "thread":
             return await self._run_threads(task_queue, request_queue)
 
         stop_event = self._run_stop
         count = 1 if self.mode == "inline" else self.settings.workers
-        # Workers share one event loop here, so a single throttle can enforce
-        # per-domain limits across them; thread/process workers own one each.
-        self._throttle = DomainThrottle(self.settings)
+        # Workers share one event loop here, so a single throttle enforces
+        # per-domain limits across them; other modes get a coordinator too.
+        self._throttle = InLoopThrottle(self.settings)
         runtimes = [
             self._new_runtime(
                 task_queue,
                 request_queue,
                 f"{self.settings.name}-{index}",
-                resources=self.resources,
                 external_stop=stop_event,
                 spider=self.spider,
                 throttle=self._throttle,
@@ -519,6 +641,8 @@ class CrawlerEngine:
         errors: list[BaseException] = []
         close_reasons: list[str] = []
         stop_event = self._run_stop
+        throttle = InLoopThrottle(self.settings)
+        proxy = ThreadThrottleProxy(asyncio.get_running_loop(), throttle)
 
         def target(index: int) -> None:
             try:
@@ -526,8 +650,8 @@ class CrawlerEngine:
                     task_queue,
                     request_queue,
                     f"{self.settings.name}-thread-{index}",
-                    resources=self.resources,
                     external_stop=stop_event,
+                    throttle=proxy,
                 )
                 asyncio.run(runtime.run())
                 if runtime.close_reason is not None:
@@ -561,20 +685,21 @@ class CrawlerEngine:
         task_queue: TaskQueue,
         request_queue: RequestQueue,
         worker_id: str,
-        resources: ResourceManager,
         external_stop: Any = None,
         spider: Spider | None = None,
-        throttle: DomainThrottle | None = None,
+        throttle: Any = None,
     ) -> WorkerRuntime:
         if spider is None:
             spider = self.spider_cls()
         spider.settings = self.settings
+        shared = self.mode in ("inline", "async")
         return WorkerRuntime(
             spider=spider,
             settings=self.settings,
             task_queue=task_queue,
             request_queue=request_queue,
-            resources=resources,
+            purser=self.purser if shared else None,
+            handoff=None if shared else self._purser_handoff,
             worker_id=worker_id,
             signals=self.signals,
             stats=self.stats,
@@ -592,50 +717,41 @@ class CrawlerEngine:
         if self.settings.purser_mode == "embedded":
             raise ConfigError("process mode cannot use an embedded purser; use local or off")
 
-        ctx = multiprocessing.get_context(self.settings.mp_start_method)
+        ctx = cast(
+            "multiprocessing.context.DefaultContext",
+            multiprocessing.get_context(self.settings.mp_start_method),
+        )
         stop_event = self._run_stop
         seeding_done = self._seeding_done
         if isinstance(task_queue, SharedMemoryTaskQueue):
             tq_config = shared_task_queue_config(task_queue)
-        elif isinstance(task_queue, RedisTaskQueue):
-            tq_config = redis_task_queue_config(task_queue.settings)
         else:
             raise ConfigError(
-                "process mode requires a shared-memory queue or a Redis queue; "
+                "process mode requires a shared-memory task queue; "
                 "pass task_queue=None to let the engine choose"
             )
         if isinstance(request_queue, SharedMemoryRequestQueue):
             rq_config = shared_request_queue_config(request_queue)
-        elif isinstance(request_queue, RedisRequestQueue):
-            rq_config = redis_request_queue_config(request_queue.settings)
         else:
             raise ConfigError(
-                "process mode requires a shared-memory request queue or a Redis "
-                "request queue; pass request_queue=None to let the engine choose"
+                "process mode requires a shared-memory request queue; "
+                "pass request_queue=None to let the engine choose"
             )
+        throttle_config = process_throttle_config(self._ensure_manager())
         stats_queue = ctx.Queue()
         close_reason_queue = ctx.Queue()
 
-        scheduler_address = (
-            self.purser_runtime.scheduler_address
-            if self.purser_runtime is not None
-            else None
-        )
-        pool_meta = (
-            self.purser_runtime.pool_meta
-            if self.purser_runtime is not None
-            else None
-        )
         worker_config = {
             "settings": self.settings.to_dict(),
             "spider_path": object_path(self.spider_cls),
             "task_queue": tq_config,
             "request_queue": rq_config,
-            "scheduler_address": scheduler_address,
-            "purser_pools": pool_meta,
-            "resource_types": self._resource_type_paths,
+            "purser": (
+                None if self._purser_handoff is None else self._purser_handoff.to_config()
+            ),
             "stop_event": stop_event,
             "seeding_done": seeding_done,
+            "throttle": throttle_config,
             "stats_queue": stats_queue,
             "close_reason_queue": close_reason_queue,
         }
@@ -672,6 +788,7 @@ class CrawlerEngine:
                     if code not in (0, None):
                         if restarts[index] < self.settings.worker_restart_limit:
                             restarts[index] += 1
+                            await self._recover_crashed_worker(index, process)
                             slots[index] = spawn(index)
                             alive = True
                             logger.warning(
@@ -713,6 +830,24 @@ class CrawlerEngine:
             )
         return close_reason
 
+    async def _recover_crashed_worker(self, index: int, process: Any) -> None:
+        # The worker is known dead, so return its claims now instead of
+        # waiting for INFLIGHT_TIMEOUT to expire them.
+        if process.pid is None:
+            return
+        owner = worker_owner(index, process.pid)
+        for queue in (self._task_queue, self._request_queue):
+            if not isinstance(
+                queue, (SharedMemoryTaskQueue, SharedMemoryRequestQueue)
+            ):
+                continue
+            try:
+                await queue.requeue_owner(owner)
+            except Exception:
+                logger.exception(
+                    "failed to recover in-flight work from worker %s", index
+                )
+
     def _drain_stats(self, stats_queue: Any) -> None:
         while True:
             try:
@@ -738,27 +873,12 @@ class CrawlerEngine:
                 reason = str(value)
 
 
-async def _log_stats_periodically(interval: float, stats: Stats, spider: Spider) -> None:
-    while True:
-        await asyncio.sleep(interval)
-        log_stats(stats, spider)
-
-
 async def _cancel_task(task: asyncio.Task[Any] | None) -> None:
     if task is None:
         return
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
-
-
-def _make_task_queue(settings: Settings) -> TaskQueue:
-    if settings.queue_backend == "redis":
-        return RedisTaskQueue(settings)
-    return MemoryTaskQueue(
-        poll_interval=min(0.05, settings.claim_poll_interval),
-        order=settings.queue_order,
-    )
 
 
 class _StatsDeltaSender:
@@ -794,46 +914,28 @@ def run_process_worker(config: dict[str, Any], index: int) -> None:
     spider.settings = settings
     task_queue = task_queue_from_config(config["task_queue"])
     request_queue = request_queue_from_config(config["request_queue"])
+    owner = worker_owner(index)
+    if isinstance(task_queue, SharedMemoryTaskQueue):
+        task_queue.bind_owner(owner)
+    if isinstance(request_queue, SharedMemoryRequestQueue):
+        request_queue.bind_owner(owner)
 
-    scheduler = None
-    if config.get("scheduler_address"):
-        from purser.local.protocol import SchedulerAddress
-
-        address = SchedulerAddress.from_env(config["scheduler_address"])
-        scheduler = SimpleNamespace(address=address)
-
-    resource_types: dict[str, type] = {}
-    for kind, path in (config.get("resource_types") or {}).items():
-        try:
-            resource_types[str(kind)] = load_object(path)
-        except Exception:
-            logger.warning(
-                "could not restore resource type %r from %r", kind, path, exc_info=True
-            )
-    backend = make_backend(
-        settings,
-        scheduler,
-        resource_types=resource_types,
-        pools=config.get("purser_pools"),
-    )
-    resources = ResourceManager(backend, settings)
+    handoff = None
+    if config.get("purser"):
+        handoff = PurserHandoff.from_config(config["purser"])
+    throttle = None
+    if config.get("throttle"):
+        throttle = process_throttle_from_config(config["throttle"], settings)
     stats = Stats()
     stats_queue = config.get("stats_queue")
     close_reason_queue = config.get("close_reason_queue")
     reporter = _StatsDeltaSender(stats, stats_queue) if stats_queue is not None else None
 
     async def main() -> None:
-        await resources.start()
         await task_queue.open()
         await request_queue.open()
         runtime = None
-        stats_task = None
         report_task = None
-        interval = float(settings.stats_interval or 0)
-        if interval > 0 and settings.getbool("LOG_ENABLED"):
-            stats_task = asyncio.create_task(
-                _log_stats_periodically(interval, stats, spider)
-            )
         if reporter is not None:
             report_task = asyncio.create_task(
                 reporter.run(float(settings.process_stats_interval))
@@ -844,25 +946,32 @@ def run_process_worker(config: dict[str, Any], index: int) -> None:
                 settings=settings,
                 task_queue=task_queue,
                 request_queue=request_queue,
-                resources=resources,
+                handoff=handoff,
                 worker_id=f"{settings.name}-proc-{os.getpid()}-{index}",
                 stats=stats,
                 external_stop=config["stop_event"],
                 normalize_callbacks=True,
                 seeding_done=config.get("seeding_done"),
+                throttle=throttle,
             )
             await runtime.run()
         finally:
             await _cancel_task(report_task)
-            await _cancel_task(stats_task)
             await request_queue.close()
             await task_queue.close()
-            await resources.close()
+            if handoff is not None:
+                try:
+                    await close_worker_purser(sync=handoff.sync)
+                except Exception:
+                    logger.exception("failed to close purser worker handles")
             if reporter is not None:
                 reporter.flush()
-            if close_reason_queue is not None and runtime is not None:
-                if runtime.close_reason is not None:
-                    close_reason_queue.put(runtime.close_reason)
+            if (
+                close_reason_queue is not None
+                and runtime is not None
+                and runtime.close_reason is not None
+            ):
+                close_reason_queue.put(runtime.close_reason)
 
     try:
         asyncio.run(main())

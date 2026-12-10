@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-import tempfile
+import time
 
 import pytest
 
@@ -40,37 +40,35 @@ class _CrashOnceSpider(MultiProcessSpider):
     name = "crash-once"
 
     def start_tasks(self):
-        marker = os.path.join(
-            tempfile.gettempdir(), f"pcrawl-crash-once-{os.getpid()}.flag"
-        )
-        try:
-            os.remove(marker)
-        except FileNotFoundError:
-            pass
-        yield Task(payload={"index": 0, "marker": marker})
+        yield Task(payload={"index": 0})
         yield Task(payload={"index": 1})
 
     def start_requests(self, task, ctx):
-        marker = task.payload.get("marker")
-        if marker and not os.path.exists(marker):
+        marker = self.settings.get("CRASH_MARKER")
+        if task.payload["index"] == 0 and marker and not os.path.exists(marker):
             with open(marker, "w", encoding="utf-8") as handle:
                 handle.write("crashed")
             os._exit(1)
         yield Item(index=task.payload["index"])
 
 
-def test_process_worker_restart_recovers_after_crash():
-    marker = os.path.join(
-        tempfile.gettempdir(), f"pcrawl-crash-once-{os.getpid()}.flag"
-    )
-    try:
-        stats = CrawlerEngine(
-            _CrashOnceSpider,
-            _fast_settings(workers=1, worker_restart_limit=1),
-        ).run()
-    finally:
-        if os.path.exists(marker):
-            os.remove(marker)
+def test_process_worker_restart_recovers_after_crash(tmp_path):
+    marker = tmp_path / "crash.marker"
+    started = time.monotonic()
+    stats = CrawlerEngine(
+        _CrashOnceSpider,
+        _fast_settings(
+            workers=1,
+            worker_restart_limit=1,
+            inflight_timeout=600,
+            CRASH_MARKER=str(marker),
+        ),
+    ).run()
+    elapsed = time.monotonic() - started
 
-    assert stats["item_scraped"] == 1
-    assert os.path.exists(marker) is False
+    assert marker.exists()
+    # The crashed claim is retried, so both tasks complete exactly once.
+    assert stats["item_scraped"] == 2
+    # A known-dead worker's claim is requeued immediately, not after
+    # INFLIGHT_TIMEOUT (set to 600s here).
+    assert elapsed < 60

@@ -1,6 +1,6 @@
 # 信号与统计
 
-pcrawl 提供两个观测面：`Stats` 计数器与 `SignalManager` 事件。它们都不依赖外部监控系统，接入 Prometheus、日志或告警由你在钩子里完成。
+pcrawl 提供两个观测面：`Stats` 计数器与 `SignalManager` 事件。它们都不依赖外部监控系统，接入 Prometheus、日志或告警由你在钩子或 `StatsExporter` 里完成。
 
 ## 统计计数器
 
@@ -33,6 +33,8 @@ print(stats.snapshot())
     "request_ignored": 0,
     "request_filtered": 7,
     "item_scraped": 498,
+    "domain.example.com.succeeded": 480,
+    "domain.example.com.dropped": 1,
     "log_count/INFO": 2,
     "log_count/WARNING": 1,
 }
@@ -50,10 +52,12 @@ print(stats.snapshot())
 | `request_failed` | 失败尝试计一次：交给 errback，或回调抛异常（非致命时 ack 后继续） |
 | `request_dropped` | request 超过最大重试次数并 ack |
 | `request_retried` | request 放回队列等待重试 |
-| `request_resource_retried` | 请求级资源暂不可用，request 放回队列等待资源 |
 | `request_ignored` | 请求阶段抛 `IgnoreRequest` |
 | `request_filtered` | 请求被去重过滤，或回调 yield 的请求被过滤 |
 | `item_scraped` | Item 经过全部 Pipeline 后计数 |
+| `domain.<host>.<event>` | 按域名统计 `succeeded` / `failed` / `retried` / `dropped`；域名表最多 1000 个，超出的归入 `domain.other.*` |
+| `pool.<name>.<key>` | 资源池 gauge：`total`、`open`、`active_leases`、`waiting`、`avg_health`，以及 `counts.<state>` |
+| `queue.request.ready` | 请求队列未领取条目数；fanout 失控时该值持续攀升，是 `request_high_watermark` 的主要观测指标 |
 | `log_count/<LEVEL>` | 引擎运行期间产生的各等级日志条数（`LOG_ENABLED=False` 时不统计） |
 
 注意：
@@ -61,10 +65,10 @@ print(stats.snapshot())
 - 没有 `task_failed` 计数器；task 失败通过 `task_retried` / `task_dropped` 和 `TASK_FAILED` 信号观测。
 - request 的终态区分两种：交给 errback 计 `request_failed`，重试耗尽丢弃计 `request_dropped`。
 - `TASK_FAILED` / `REQUEST_FAILED` 信号在每次失败尝试时触发（包括之后会被重试的失败）；终态用 `*_retried` / `*_dropped` 计数区分。
-- HTTP 状态码在 `request_retry_http_codes` 内时，无 errback 则先重试，最终丢弃才计 `request_dropped`。
-- 请求级资源获取失败走独立的 `request_resource_retried`，不消耗 `Request.retries` 的 HTTP 重试预算，也不调用 errback；单独计数超过 `request_max_retries` 后丢弃。
+- HTTP 状态码在 `REQUEST_RETRY_HTTP_CODES` 内时，无 errback 则先重试，最终丢弃才计 `request_dropped`。
 - 下载异常若被中间件恢复为 `Response`，不会计 `request_failed` / `request_dropped`。
-- `Stats` 只存在于当前进程；`process` 模式下每个子进程各有一份，按 `process_stats_interval` 秒向父进程发送增量，退出时再合并剩余部分。
+- 池 gauge 由父进程按 `STATS_INTERVAL` 采样；`process` 模式下父进程没有 worker 的 purser 句柄，因此池指标只在引擎自己持有 purser（`inline` / `async` / `thread`）时有值。
+- `Stats` 只存在于当前进程；`process` 模式下每个子进程各有一份，按 `PROCESS_STATS_INTERVAL` 秒向父进程发送增量，退出时再合并剩余部分。
 
 在 Spider 内可以直接使用上下文里的计数器：
 
@@ -74,6 +78,42 @@ def parse(self, response, ctx):
     yield Item(url=response.url)
 ```
 
+## 周期采样与导出
+
+`STATS_INTERVAL`（默认 `10.0`，`<=0` 关闭）控制父进程的采样循环：每个周期采样资源池与队列 gauge、调用所有 `StatsExporter`、并输出一行统计日志。运行结束时会再做一次最终采样与导出。
+
+`STATS_EXPORTERS` 是一组 import path，每个对象实现 `StatsExporter` 协议：
+
+```python
+from pcrawl import CrawlerEngine, StatsExporter
+
+
+class JsonLineExporter:
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    async def export(self, stats: dict) -> None:
+        import json
+
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(stats, ensure_ascii=False) + "\n")
+
+
+engine = CrawlerEngine(
+    MySpider,
+    settings={
+        "STATS_EXPORTERS": ("myproject.exporters:JsonLineExporter",),
+    },
+)
+```
+
+要点：
+
+- 条目可以是 import path、类或实例；类优先调用 `from_settings(settings)`，否则无参构造；
+- `export(stats)` 接收 `Stats.snapshot()` 的副本，同步或异步实现都可以；
+- 单个 exporter 抛异常只记日志，不影响其他 exporter 与采集；
+- 需要 Prometheus 之类的接入时，在 exporter 里把 `pool.*` / `domain.*` 映射为 gauge 与 counter 即可。
+
 ## 信号
 
 信号处理器按连接顺序执行，支持同步或异步函数。处理器异常只记录日志，不会中断采集：
@@ -82,10 +122,12 @@ def parse(self, response, ctx):
 from pcrawl import (
     CrawlerEngine,
     ITEM_SCRAPED,
+    REQUEST_DROPPED,
     REQUEST_FAILED,
     SESSION_OPENED,
     SPIDER_CLOSED,
     SPIDER_OPENED,
+    TASK_DROPPED,
     TASK_FAILED,
 )
 
@@ -104,14 +146,24 @@ def on_task_failed(task, exception, worker_id):
     print("task failed", task.id, type(exception).__name__)
 
 
+def on_task_dropped(task, exception, worker_id):
+    print("task dropped", task.id, type(exception).__name__)
+
+
 def on_request_failed(request, exception, response, worker_id):
     print("request failed", request.url, response.status if response else exception)
+
+
+def on_request_dropped(request, failure, worker_id):
+    print("request dropped", request.url, failure)
 
 
 engine.signals.connect(SPIDER_OPENED, on_open)
 engine.signals.connect(ITEM_SCRAPED, on_item)
 engine.signals.connect(TASK_FAILED, on_task_failed)
+engine.signals.connect(TASK_DROPPED, on_task_dropped)
 engine.signals.connect(REQUEST_FAILED, on_request_failed)
+engine.signals.connect(REQUEST_DROPPED, on_request_dropped)
 ```
 
 处理器按关键字接收参数，签名必须接受对应信号传入的键：
@@ -127,9 +179,11 @@ engine.signals.connect(REQUEST_FAILED, on_request_failed)
 | `TASK_RECEIVED` | `task`, `worker_id` |
 | `TASK_SUCCEEDED` | `task`, `worker_id` |
 | `TASK_FAILED` | `task`, `exception`, `worker_id` |
+| `TASK_DROPPED` | `task`, `exception`, `worker_id` |
 | `REQUEST_RECEIVED` | `request`, `worker_id` |
 | `REQUEST_SUCCEEDED` | `request`, `worker_id` |
 | `REQUEST_FAILED` | `request`, `exception`, `response`, `worker_id` |
+| `REQUEST_DROPPED` | `request`, `failure`, `worker_id` |
 | `ITEM_SCRAPED` | `item`, `worker_id` |
 
 `disconnect(signal, handler)` 可移除处理器。也可以在组件里直接使用上下文：
@@ -142,15 +196,17 @@ async def process_item(self, item, spider, ctx):
 
 `ctx.signals` 与 `ctx.stats` 指向当前 worker 的实例，适合组件内部埋点。
 
-### 各模式的可见性
+对应的 Spider 钩子（`on_task_error`、`on_task_dropped`、`on_request_dropped`）见 [Spider 钩子](../reference/spider.md)。
+
+### 各模式的可见性 {: #mode-visibility }
 
 | 模式 | 统计 | 信号 |
 | --- | --- | --- |
 | `inline` / `async` | 与引擎共享 | 与引擎共享 |
 | `thread` | 线程安全共享 | 与引擎共享，处理器可能并发执行 |
-| `process` | 子进程结束时合并到父进程 | **子进程内不调用父进程连接的处理器** |
+| `process` | 子进程按周期发送增量，结束时合并到父进程 | **子进程内不调用父进程连接的处理器** |
 
-`process` 模式下 `SPIDER_OPENED` / `SPIDER_CLOSED` 仍在父进程触发；`WORKER_*`、`SESSION_*`、`TASK_*`、`REQUEST_*`、`ITEM_SCRAPED` 发生在子进程内，父进程注册的处理器收不到。需要跨进程观测时，用 Redis/消息队列或日志落盘，而不是依赖 `SignalManager`。
+`process` 模式下 `SPIDER_OPENED` / `SPIDER_CLOSED` 仍在父进程触发；`WORKER_*`、`SESSION_*`、`TASK_*`、`REQUEST_*`、`ITEM_SCRAPED` 发生在子进程内，父进程注册的处理器收不到。需要跨进程观测时，使用日志、`StatsExporter` 或把事件写入外部系统，而不是依赖父进程的 `SignalManager`。
 
 ## 日志
 
@@ -181,9 +237,9 @@ stats = engine.run()
 
 | logger | 内容 |
 | --- | --- |
-| `pcrawl.engine` | 资源后端、队列、supervisor 生命周期 |
+| `pcrawl.engine` | purser 启停、队列、supervisor 生命周期、worker 崩溃重启 |
 | `pcrawl.runtime` | task/request 重试与丢弃 |
-| `pcrawl.queue` | 队列异常 |
+| `pcrawl.queue` | 队列异常、在途超时回收、崩溃 worker 的条目重投 |
 | `pcrawl.resources` | 租约、心跳、资源异常 |
 | `pcrawl.signals` | 处理器失败 |
 | `pcrawl.middleware` / `pcrawl.pipeline` | 组件失败 |
@@ -199,12 +255,12 @@ class MySpider(Spider):
 
 请求级日志由 `LogFormatter` 产出：成功响应记 DEBUG `Crawled (<status>) <url> (referer: <referer>)`，最终丢弃记 WARNING `Dropped <url>: <reason>`。想在日志里看到 `Crawled` 需要 `LOG_LEVEL=DEBUG`。
 
-`STATS_INTERVAL > 0` 时周期输出一行统计，包含请求数、Item 数、重试数和丢弃数：
+`STATS_INTERVAL > 0` 时父进程每个周期输出一行统计，包含请求数、Item 数、重试数和丢弃数（`process` 模式输出的是子进程增量的合并值）：
 
 ```text
 Crawled 10 requests, scraped 10 items (retries: 0, dropped: 0)
 ```
 
-`inline` / `async` / `thread` 由父进程输出；`process` 模式由各子进程各自输出。所有记录同时计入 `log_count/<LEVEL>`。
+所有记录同时计入 `log_count/<LEVEL>`。
 
 `process` 模式下每个子进程各自打开 `LOG_FILE` 追加写，字节级行可能交错，不保证单一有序文件。

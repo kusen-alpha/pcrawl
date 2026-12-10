@@ -1,110 +1,82 @@
 from __future__ import annotations
 
-import asyncio
-import random
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlsplit
 
+from .cookies import CookieJar
+from .exceptions import ConfigError
 from .http import Request, Response
 from .settings import Settings
-
-
-@dataclass
-class _DomainState:
-    next_at: float = 0.0
-    delay: float = 0.0
-    semaphore: asyncio.Semaphore | None = field(default=None, repr=False)
-
-
-class DomainThrottle:
-    """Per-domain concurrency cap and delay, with optional adaptive backoff."""
-
-    def __init__(self, settings: Settings) -> None:
-        self.base_delay = max(0.0, float(settings.download_delay))
-        self.limit = int(settings.concurrent_requests_per_domain)
-        self.randomize = bool(settings.randomize_download_delay)
-        self.autothrottle = bool(settings.autothrottle_enabled)
-        self.start_delay = max(0.0, float(settings.autothrottle_start_delay))
-        self.max_delay = max(self.start_delay, float(settings.autothrottle_max_delay))
-        self.retry_codes = {int(code) for code in settings.request_retry_http_codes}
-        self._states: dict[str, _DomainState] = {}
-
-    def _state(self, host: str) -> _DomainState:
-        state = self._states.get(host)
-        if state is None:
-            state = _DomainState(delay=self.start_delay)
-            if self.limit > 0:
-                state.semaphore = asyncio.Semaphore(self.limit)
-            self._states[host] = state
-        return state
-
-    def _delay(self) -> float:
-        delay = self.base_delay
-        if self.randomize and delay > 0:
-            delay *= random.uniform(0.5, 1.5)
-        return delay
-
-    @asynccontextmanager
-    async def slot(self, host: str):
-        state = self._state(host)
-        if state.semaphore is not None:
-            await state.semaphore.acquire()
-        try:
-            while True:
-                now = asyncio.get_running_loop().time()
-                wait = state.next_at - now
-                if wait <= 0:
-                    delay = max(self._delay(), state.delay if self.autothrottle else 0.0)
-                    state.next_at = now + delay
-                    break
-                await asyncio.sleep(wait)
-            yield state
-        finally:
-            if state.semaphore is not None:
-                state.semaphore.release()
-
-    def record(self, state: _DomainState, status: int | None) -> None:
-        if not self.autothrottle:
-            return
-        failed = status is None or status in self.retry_codes or status >= 500
-        if failed:
-            state.delay = min(self.max_delay, max(self.start_delay, state.delay * 2))
-        else:
-            state.delay = max(self.start_delay, state.delay * 0.9)
+from .throttle import InLoopThrottle
+from .utils import (
+    accepts_named_parameter,
+    accepts_positional_count,
+    load_object,
+    maybe_await,
+)
 
 
 class HttpDownloader:
     """Async HTTP downloader backed by httpx.
 
-    It has no knowledge of proxies, accounts or browsers. Request-scoped
-    resources are exposed through ``request.meta`` by ``Spider.bind_resource``
-    and can be applied by a downloader middleware or a custom downloader.
+    It has no knowledge of accounts or browsers. Request-scoped settings are
+    read from ``request.meta``: ``timeout`` overrides the download timeout and
+    ``proxy`` selects an httpx client built for that proxy, so one downloader
+    can rotate proxies per request.
+
+    The throttle coordinates per-domain limits across every worker of the
+    crawl; ``cookies`` is the active session's :class:`CookieJar`.
     """
 
-    def __init__(self, settings: Settings, throttle: DomainThrottle | None = None) -> None:
+    def __init__(self, settings: Settings, throttle: Any = None) -> None:
+        self.settings = settings
+        self.throttle = throttle or InLoopThrottle(settings)
+        self.cookies: CookieJar | None = None
+        self._clients: dict[str | None, Any] = {}
+
+    def _client_for(self, request: Request) -> Any:
         import httpx
 
-        self.settings = settings
-        self.throttle = throttle or DomainThrottle(settings)
-        self._client = httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=httpx.Timeout(settings.download_timeout),
-            headers={"User-Agent": settings.user_agent},
-            trust_env=settings.trust_env,
-        )
+        proxy = request.meta.get("proxy")
+        key = str(proxy) if proxy else None
+        client = self._clients.get(key)
+        if client is None:
+            options: dict[str, Any] = {
+                "follow_redirects": True,
+                "timeout": httpx.Timeout(self.settings.download_timeout),
+                "headers": {"User-Agent": self.settings.user_agent},
+                "trust_env": self.settings.trust_env,
+            }
+            if key is not None:
+                options["proxy"] = key
+            client = httpx.AsyncClient(**options)
+            self._clients[key] = client
+        return client
 
     @staticmethod
     def _host(url: str) -> str:
         return urlsplit(url).netloc.lower()
 
+    @staticmethod
+    def _set_cookie_headers(response: Any) -> tuple[str, ...]:
+        get_list = getattr(response.headers, "get_list", None)
+        if get_list is not None:
+            return tuple(get_list("set-cookie"))
+        for key, value in response.headers.items():
+            if key.lower() == "set-cookie":
+                return (value,)
+        return ()
+
     async def fetch(self, request: Request) -> Response:
+        client = self._client_for(request)
         headers = dict(request.headers)
+        if self.cookies is not None:
+            headers = self.cookies.apply(request.url, headers)
         body = request.body
         host = self._host(request.url)
-        async with self.throttle.slot(host) as state:
+        async with self.throttle.slot(host) as token:
             try:
-                response = await self._client.request(
+                response = await client.request(
                     request.method,
                     request.url,
                     headers=headers or None,
@@ -112,9 +84,12 @@ class HttpDownloader:
                     timeout=request.meta.get("timeout", self.settings.download_timeout),
                 )
             except BaseException:
-                self.throttle.record(state, None)
+                await maybe_await(self.throttle.record(token, None))
                 raise
-            self.throttle.record(state, response.status_code)
+            await maybe_await(self.throttle.record(token, response.status_code))
+        set_cookies = self._set_cookie_headers(response)
+        if self.cookies is not None and set_cookies:
+            self.cookies.update_from_response(str(response.url), set_cookies)
         return Response(
             url=str(response.url),
             status=response.status_code,
@@ -123,7 +98,40 @@ class HttpDownloader:
             request=request,
             meta=dict(request.meta),
             encoding=response.encoding,
+            cookies=set_cookies,
         )
 
     async def close(self) -> None:
-        await self._client.aclose()
+        clients, self._clients = self._clients, {}
+        for client in clients.values():
+            await client.aclose()
+
+
+def build_downloader(settings: Settings, throttle: Any = None) -> Any:
+    """Build the downloader named by ``DOWNLOADER``.
+
+    The value may be a ``module:attr`` path, a class, a factory callable, or an
+    instance. Callables are tried with ``(settings, throttle)``,
+    ``(settings, throttle=...)`` and ``(settings)`` in that order. A class may
+    also define ``from_settings``. The default is :class:`HttpDownloader`.
+    """
+
+    value = settings.downloader
+    if value is None:
+        return HttpDownloader(settings, throttle=throttle)
+    if isinstance(value, str):
+        value = load_object(value)
+    if isinstance(value, type):
+        value = getattr(value, "from_settings", None) or value
+    elif hasattr(value, "fetch"):
+        return value
+    if not callable(value):
+        raise ConfigError(
+            f"DOWNLOADER must be a downloader instance, class or callable; "
+            f"got {value!r}"
+        )
+    if accepts_named_parameter(value, "throttle"):
+        return value(settings, throttle=throttle)
+    if accepts_positional_count(value, 2):
+        return value(settings, throttle)
+    return value(settings)
