@@ -17,7 +17,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/kusen-alpha/pcrawl"
 Repository = "https://github.com/kusen-alpha/pcrawl"
-Documentation = "https://github.com/kusen-alpha/pcrawl/tree/main/docs"
+Documentation = "https://github.com/kusen-alpha/pcrawl/tree/master/docs"
 
 [project.optional-dependencies]
 # purser is developed next to this project; install it editable:
