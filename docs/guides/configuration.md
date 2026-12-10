@@ -128,7 +128,7 @@ assert settings.get("myplugin_batch") == 100
 | `request_dedup_ttl` | `86400.0` | 请求指纹保留秒数；`0` 表示队列生命周期内永久 |
 | `request_dedup_capacity` | `1_000_000` | 指纹表条目上限；超限先清过期、再按插入顺序淘汰；`0` 不限制 |
 | `download_timeout` | `30.0` | 默认下载超时 |
-| `user_agent` | `pcrawl/0.3` | 默认 User-Agent，也用于 robots.txt 匹配 |
+| `user_agent` | `pcrawl/0.4` | 默认 User-Agent，也用于 robots.txt 匹配 |
 | `trust_env` | `False` | 是否读取系统代理环境变量 |
 | `shutdown_timeout` | `30.0` | process 模式优雅退出等待时间 |
 | `worker_restart_limit` | `1` | process worker 异常退出后的重启次数；耗尽后抛 `WorkerError` |

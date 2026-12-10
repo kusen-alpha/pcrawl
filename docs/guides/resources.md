@@ -6,7 +6,7 @@ pcrawl 只做三件事：
 
 1. 把执行模式告诉 `start_resources`，由你构造合适的内嵌或本地 purser；
 2. 在 worker 会话建立与结束时调用 `open_session` / `close_session`，并保证会话结束时归还 `ctx.session.leases` 中登记的全部租约；
-3. 识别 purser 的“无资源”和“租约丢失”两类异常，驱动会话重试与重建。
+3. 识别 purser 的“无资源”“租约丢失”“用量到顶”三类异常，驱动会话重试与重建。
 
 ## 不需要资源时
 
@@ -113,10 +113,10 @@ def session_routes(self, ctx):              # 可选：限制该会话能领取�
 
 - `ctx.session` 是当前 `WorkerSession`；`leases` 字典按池名存放租约，`user` 存放任意会话状态（浏览器对象、登录结果等）；
 - `ctx.purser` 就是 `start_resources` 返回的那个 purser 实例；`ctx.purser.pool(name)` 取池（即 `get_pool(name)` 的别名写法）；
-- `ctx.invalidate(outcome)` 标记当前会话不可再用；当前 task / request 收尾后 worker 会关闭会话并按 `close_session` 流程回收租约，再开新会话；
+- `await ctx.invalidate(outcome)` 标记当前会话不可再用；当前 task / request 收尾后 worker 会关闭会话并按 `close_session` 流程回收租约，再开新会话；
 - `ctx.worker_id` 可用于租约的 `consumer` 字段。
 
-会话结束时框架调用 `close_session`，随后对 `ctx.session.leases` 中仍持有的租约逐一 `release(outcome=…)`。手动提前归还时用 `await ctx.session.release(name, outcome=...)`，它会从字典中移除该租约。
+会话结束时框架调用 `close_session`，随后对 `ctx.session.leases` 中仍持有的租约逐一 `release(outcome=…)`。手动提前归还直接用租约本身：异步钩子写 `await lease.release(outcome=...)`，同步钩子写 `lease.release(outcome=...)`。`release()` 幂等，重复调用或已经因异常回收都不会报错。
 
 `session_routes()` 返回 `set[str]` 或 `None`（任意路由）。返回的路由与 `Task.route` / `Request.route`（默认 `""`）精确匹配；重新建会话后会再次调用。
 
@@ -135,31 +135,46 @@ pcrawl 不定义资源异常，全部使用 purser 自带异常：
 | --- | --- | --- |
 | 暂无可用资源 | `PoolEmpty` / `PoolExhausted` / `QuotaExceeded` / `NoSuitableResource` | 等待后重试打开会话，最多 `resource_retries` 次 |
 | 租约丢失 / 过期 / 被撤销 | `LeaseLost` / `LeaseExpired` / `LeaseRevoked` | 回收并重建会话，当前条目原样重新排队，不消耗重试预算 |
+| 租约用量到顶 | `LeaseLimitReached` | 以 `QUOTA_EXHAUSTED` 回收会话（资源转入配额耗尽、等待轮换），当前条目重新排队，不消耗重试预算 |
 | 资源被封禁 | 由你的代码处理 | 参考下方“封禁资源” |
 
 `resource_retries`（默认 `3`）是单个 worker 连续打开会话失败的上限，不是无限重试。每次失败后等待 0.5 秒；真正的资源排队在 purser 内部完成（`AcquireRequest(timeout=...)` 与池的 `wait_timeout`）。worker 放弃后若运行结束时队列仍有未完成条目，`run()` 抛 `ResourceUnavailable`，不会把积压误报为 `finished`。
 
 ### 封禁资源
 
-purser 把“归还结果”和“资源状态”分开：
+租约上有两条相关路径：`release(outcome=...)` 只记录这次租约的结果；`await lease.ban(reason=...)` 一步完成三件事——以 `UsageOutcome.BANNED` 归还租约、把资源转为 `BANNED`、撤销该资源上其他仍存活的租约。已归还未租出的令牌同样可以 `ban()`，资源照样退役；资源本身已经是 `BANNED` / `ARCHIVED` 时返回 `False`。
 
 ```python
 async def start_requests(self, task, ctx):
-    pool = ctx.purser.pool("account")
     lease = ctx.session.leases["account"]
     try:
         yield Item(...)
     except AuthRequired:
-        await lease.release(outcome=UsageOutcome.BANNED)
-        await pool.admin.ban(lease.rid, reason="login rejected")
-        ctx.invalidate(UsageOutcome.BANNED)
+        await lease.ban(reason="login rejected")
+        await ctx.invalidate(UsageOutcome.BANNED)
 ```
 
-- `release(outcome=...)` 只影响这次租约的结果统计；
-- `pool.admin.ban(rid, reason=...)` 才把资源本身移出可租集合；
-- `ctx.invalidate(...)` 让当前会话在收尾后重建，并从池里拿到新的资源。
+- `lease.ban(reason=...)` 同时作用于这次租约和资源本身，不需要再摸 `pool.admin`；
+- `await ctx.invalidate(...)` 让当前会话在收尾后重建，并从池里拿到新的资源；
+- 同步钩子里对应写 `lease.ban(reason=...)`，不加 `await`。
 
-`session.invalidate(outcome)` 不抛异常，适合“不想打断当前回调、但下一次必须换资源”的场景。需要立即中断时，直接 `raise` 任意异常即可按任务/请求重试策略处理。
+`await ctx.invalidate(outcome)` 不抛异常，适合“不想打断当前回调、但下一次必须换资源”的场景。需要立即中断时，直接 `raise` 任意异常即可按任务/请求重试策略处理；会话回收时仍持有的租约按 `release` 处理，需要连资源一起退役时请先 `ban()`。
+
+### 用量到顶
+
+`await lease.mark_used(n=1)` 在租约上累计用量并返回新值；内嵌模式下它是纯本地计数、不产生 IO，远程模式下经调度进程转发。`use_limit=N` 表示最多成功使用 N 次，第 N+1 次调用抛 `LeaseLimitReached` 且 `used` 不变，引擎会自动以 `QUOTA_EXHAUSTED` 回收会话，当前条目重新排队且不消耗重试预算：
+
+```python
+async def parse(self, response, ctx):
+    lease = ctx.session.leases["account"]
+    ...                    # 本次请求消耗了一次账号额度
+    await lease.mark_used()  # 超出 use_limit 时抛 LeaseLimitReached，无需自己 try/except
+    yield Item(...)
+```
+
+- 计数与归还同步：成功的使用逐次记入租约并随 `release()` 上报，资源据此转入 `QUOTA_EXHAUSTED` 并在池内轮换；被拒的那次不计入 `used`；
+- 生命周期方法遵循钩子范式：异步钩子里 `mark_used` / `expired` / `renew` / `release` / `ban` 全部 `await`，同步钩子里全部直接调用，只有属性读写保持同步；
+- 资源级别的跨会话上限由池的 `usage_quota` 保证：`used_count` 累积到上限后资源不再被分配，`acquire()` 抛 `QuotaExceeded`，由“暂无可用资源”路径等待轮换。
 
 ## 自定义资源类型
 
@@ -220,7 +235,7 @@ class DeviceSpider(AsyncSpider):
 
 父进程中的 `ProcessPurser` / `SyncProcessPurser` 负责持有调度进程；引擎把调度地址和池清单（`name → kind`）序列化进 worker，worker 用与父对象同风格的官方 `worker(...)` 入口连接并调用 `ensure_pool(name, kind)` 跟踪父进程已创建的池。关闭时引擎先清理 worker 句柄，再关闭父进程的 purser。
 
-`RemotePool` 的方法与 `ResourcePool` 同名同形，全部为 `async`；`SyncRemotePool` 为同步方法。`acquire()` 返回的租约对象字段与内嵌模式一致（`rid`、`payload`、`resource`、`used`、`outcome`）。`lease.release(...)` 在 `RemotePool` 租约上是同步调用，在 `ResourcePool` 租约上是 `async`；`ctx.session.release(...)` / `release_all()` 对两者都可用。
+`RemotePool` 的方法与 `ResourcePool` 同名同形，全部为 `async`；`SyncRemotePool` 为同步方法。`acquire()` 返回的租约对象字段与内嵌模式一致（`rid`、`payload`、`resource`、`used`、`outcome`）。租约语法跟随钩子范式：异步钩子拿到的是可 `await` 的租约（内嵌 `Lease` 或 `RemotePool` 的 `RemoteLease`），同步钩子拿到的是阻塞租约（`SyncRemoteLease`），因此 `await lease.release()` / `lease.release()` 在各自的钩子里都只有一种写法；`await ctx.session.release_all()` 由框架内部适配两种形态。
 
 线程模式复用同一进程内的 worker 句柄；purser 客户端按线程持有连接，因此多 worker 并发 acquire 不会被串行化。
 
@@ -231,7 +246,7 @@ class DeviceSpider(AsyncSpider):
 | 启动 | 调用 `start_resources(*, mode)`，按 `purser_mode` 校验，必要时 `await purser.start()` |
 | worker 会话开始 | 构造 `WorkerSession`，调用 `open_session(ctx)` |
 | 采集 | worker 直接使用 `ctx.purser` 与 `ctx.session.leases` |
-| 会话重建 | `ctx.invalidate(...)`、租约丢失或打开会话失败触发 |
+| 会话重建 | `await ctx.invalidate(...)`、租约丢失或打开会话失败触发 |
 | 会话结束 | 调用 `close_session(ctx, reason)`，随后归还全部会话租约并丢弃会话 cookie |
 | 关闭 | 清理 worker 句柄，关闭父进程 purser |
 

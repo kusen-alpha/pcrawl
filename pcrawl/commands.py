@@ -89,6 +89,19 @@ def _coerce_setting(value: str) -> Any:
         return stripped
 
 
+def spider_arg_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    for item in getattr(args, "spider_args", []) or []:
+        if "=" not in item:
+            raise UsageError(f"-a expects NAME=VALUE, got {item!r}")
+        name, raw_value = item.split("=", 1)
+        name = name.strip()
+        if not name:
+            raise UsageError(f"-a expects a non-empty name, got {item!r}")
+        overrides[name] = _coerce_setting(raw_value)
+    return overrides
+
+
 def setting_overrides(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
@@ -270,6 +283,14 @@ class CrawlCommand(Command):
         parser.add_argument(
             "spider", metavar="NAME", help="spider name registered in SPIDER_MODULES"
         )
+        parser.add_argument(
+            "-a",
+            dest="spider_args",
+            action="append",
+            default=[],
+            metavar="NAME=VALUE",
+            help="pass a spider argument, repeatable; values accept Python literals",
+        )
         parser.add_argument("--workers", type=int)
         parser.add_argument("--purser", choices=("auto", "off", "embedded", "local"))
         parser.add_argument("--keep-alive", action="store_true", default=None)
@@ -296,7 +317,12 @@ class CrawlCommand(Command):
             spider_cls = loader.load(args.spider)
         except KeyError:
             raise UsageError(f"Spider not found: {args.spider}") from None
-        engine = CrawlerEngine(spider_cls, changes, settings_module=module)
+        engine = CrawlerEngine(
+            spider_cls,
+            changes,
+            settings_module=module,
+            spider_args=spider_arg_overrides(args),
+        )
         configure_logging(engine.settings)
         log_pcrawl_info(engine.settings)
         stats = engine.run()
@@ -383,5 +409,6 @@ __all__ = [
     "NO_PROJECT_MESSAGE",
     "camel_case",
     "setting_overrides",
+    "spider_arg_overrides",
     "template_path",
 ]

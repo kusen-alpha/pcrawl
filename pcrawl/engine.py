@@ -72,13 +72,20 @@ class CrawlerEngine:
         settings: Settings | Mapping[str, Any] | None = None,
         *,
         settings_module: str | ModuleType | None = None,
+        spider_args: Mapping[str, Any] | None = None,
         task_queue: TaskQueue | None = None,
         request_queue: RequestQueue | None = None,
         signals: SignalManager | None = None,
         stats: Stats | None = None,
     ) -> None:
+        if spider_args and not isinstance(spider, type):
+            raise ConfigError(
+                "spider_args require a Spider class; a Spider instance is "
+                "already constructed"
+            )
+        self.spider_args = dict(spider_args or {})
         self.spider_cls: type[Spider] = spider if isinstance(spider, type) else type(spider)
-        self.spider = spider() if isinstance(spider, type) else spider
+        self.spider = spider(**self.spider_args) if isinstance(spider, type) else spider
         self.settings = self._resolve_settings(settings, settings_module)
         self.mode = self._resolve_execution_mode()
         self.settings.validate()
@@ -690,7 +697,7 @@ class CrawlerEngine:
         throttle: Any = None,
     ) -> WorkerRuntime:
         if spider is None:
-            spider = self.spider_cls()
+            spider = self.spider_cls(**self.spider_args)
         spider.settings = self.settings
         shared = self.mode in ("inline", "async")
         return WorkerRuntime(
@@ -744,6 +751,7 @@ class CrawlerEngine:
         worker_config = {
             "settings": self.settings.to_dict(),
             "spider_path": object_path(self.spider_cls),
+            "spider_args": dict(self.spider_args),
             "task_queue": tq_config,
             "request_queue": rq_config,
             "purser": (
@@ -910,7 +918,7 @@ def run_process_worker(config: dict[str, Any], index: int) -> None:
     settings = Settings.from_dict(config["settings"])
     configure_logging(settings)
     spider_cls = load_object(config["spider_path"])
-    spider = spider_cls()
+    spider = spider_cls(**(config.get("spider_args") or {}))
     spider.settings = settings
     task_queue = task_queue_from_config(config["task_queue"])
     request_queue = request_queue_from_config(config["request_queue"])

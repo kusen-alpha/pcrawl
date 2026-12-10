@@ -38,26 +38,24 @@ pcrawl 直接使用 `purser` 的异常类型，识别下面两组：
 
 ### 归还结果与封禁
 
-purser 把“这次使用的结论”和“资源本身的状态”分开，pcrawl 不做合并：
+purser 把“这次使用的结论”和“资源本身的状态”分开，pcrawl 不做合并，但租约提供了把两者合起来的一步式 `ban`：
 
 ```python
 from purser import UsageOutcome
 
 
 async def start_requests(self, task, ctx):
-    pool = ctx.purser.pool("account")
     lease = ctx.session.leases["account"]
     try:
         yield await fetch(task, lease)
     except LoginRejected:
-        await lease.release(outcome=UsageOutcome.BANNED)
-        await pool.admin.ban(lease.rid, reason="login rejected")
-        ctx.invalidate(UsageOutcome.BANNED)
+        await lease.ban(reason="login rejected")
+        await ctx.invalidate(UsageOutcome.BANNED)
 ```
 
-- `release(outcome=...)` / `session.release(name, outcome=...)` 只记录这次租约的结果；
-- `pool.admin.ban(rid, reason=...)` 才把资源移出可租集合；
-- `ctx.invalidate(outcome)` 不抛异常：当前 task/request 正常收尾后关闭会话并重新 `open_session`，从池中拿到下一个资源。
+- `release(outcome=...)` 只记录这次租约的结果；
+- `await lease.ban(reason=...)` 以 `UsageOutcome.BANNED` 归还租约、把资源移出可租集合，并撤销该资源上其他仍存活的租约；资源已经是 `BANNED` / `ARCHIVED` 时返回 `False`；
+- `await ctx.invalidate(outcome)` 不抛异常：当前 task/request 正常收尾后关闭会话并重新 `open_session`，从池中拿到下一个资源。
 
 需要**当前条目立即重试**时，直接抛普通异常（走任务/请求重试），或抛出 purser 的租约异常让框架重建会话并原样重投。
 

@@ -56,6 +56,16 @@ print(stats["item_scraped"])
 
 `run()` 阻塞到所有 worker 结束，返回聚合后的统计字典。CLI 的 `--json` 会把它完整打印出来。
 
+需要按次向 Spider 传参时（例如动态起始 URL），用 `spider_args`，参数写入 Spider 实例；`thread` / `process` 模式下每个 worker 的新实例收到同一份参数：
+
+```python
+stats = CrawlerEngine(
+    SimpleSpider,
+    {"workers": 4},
+    spider_args={"start_urls": ("https://example.com/?page=2",)},
+).run()
+```
+
 一个成功请求的统计大致是：
 
 ```json

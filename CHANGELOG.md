@@ -1,5 +1,26 @@
 # 更新日志
 
+## 0.4.0
+
+对齐 purser 0.9 的租约范式，新增本地用量计数。
+
+### 变更（不兼容）
+
+- 依赖 `pypurser>=0.9.1`：`RemoteLease` 的 `renew()` / `release()` 改为 `async`；`use_limit=N` 允许完整完成 N 次使用。
+- 同步 worker（`SyncProcessPurser`）拿到的租约是 `SyncRemoteLease`，`renew()` / `release()` / `with` 均为阻塞调用；异步 worker（`ProcessPurser`）拿到可 `await` 的 `RemoteLease`。租约语法始终与钩子范式一致，调用点不再需要 `_maybe_await`。
+- 租约生命周期完整对齐钩子范式：`mark_used()` / `expired()` / `renew()` / `release()` / `ban()` 在异步钩子里全部 `await`，同步钩子里全部直接调用；属性读写保持同步。
+- `ctx.invalidate(outcome)` 改为 `async`，需写成 `await ctx.invalidate(...)`；`ctx.session.invalidate(...)` 同样是协程。
+- 删除 `WorkerSession.release(name, outcome=...)`：提前归还直接对租约调用 `await lease.release(...)`（同步钩子里 `lease.release(...)`），`release()` 幂等。
+- `USER_AGENT` 默认值改为 `pcrawl/0.4`。
+
+### 新增
+
+- `CrawlerEngine` 新增 `spider_args`：Python 脚本可向 Spider 构造传参（等价 Scrapy 的 `CrawlerProcess.crawl(MySpider, **kwargs)`），参数写入实例属性，父实例与每个 thread/process worker 实例共用同一份；传入 Spider 实例时再给 `spider_args` 报 `ConfigError`。
+- CLI `crawl` 支持 Scrapy 风格的 `-a NAME=VALUE`（可重复，值按 `-s` 的字面量规则解析）；新增 `pcrawl.cmdline.execute`，在 Python 脚本中执行完整 CLI 并抛出带退出码的 `SystemExit`。
+- `LeaseLimitReached` 纳入会话管理：引擎以 `QUOTA_EXHAUSTED` 回收会话，当前条目重新排队且不消耗重试预算；`open_session` 阶段触顶按容量不足重试。
+- `lease.ban(reason=...)` 一步完成“BANNED 归还 + 资源退役 + 撤销同资源其他租约”，替代手拼 `release(...)` + `pool.admin.ban(...)`；幂等，可配合 `await ctx.invalidate(...)` 换资源。
+- 文档新增 `await lease.mark_used()` 的用量到顶用法：`use_limit=N` 的第 N 次使用成功，第 N+1 次调用才抛 `LeaseLimitReached` 触发换资源。
+
 ## 0.3.0
 
 单机可靠性大版本：移除 Redis 队列，补齐崩溃恢复、优雅关闭、会话 Cookie、robots.txt 与可观测性。

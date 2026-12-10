@@ -54,7 +54,7 @@ class SpiderContext:
             "ctx.user is only available inside a worker session"
         ).user
 
-    def invalidate(self, outcome: UsageOutcome | None = None) -> None:
+    async def invalidate(self, outcome: UsageOutcome | None = None) -> None:
         """Recycle the session once the current task/request finishes.
 
         Use this for account anomalies, manual bans or exhausted quotas. The
@@ -62,9 +62,9 @@ class SpiderContext:
         its leases and opens a fresh one.
         """
 
-        self._require_session("ctx.invalidate requires a worker session").invalidate(
-            outcome
-        )
+        await self._require_session(
+            "ctx.invalidate requires a worker session"
+        ).invalidate(outcome)
 
 
 class Spider:
@@ -86,7 +86,16 @@ class Spider:
     custom_settings: Settings | Mapping[str, Any] = {}
     settings: Settings
 
-    def __init__(self) -> None:
+    def __init__(self, **spider_args: Any) -> None:
+        """Accept per-run parameters, mirroring Scrapy's spider arguments.
+
+        ``CrawlerEngine(..., spider_args={...})`` forwards the mapping here;
+        each entry becomes an instance attribute, so ``CrawlerEngine(
+        MySpider, spider_args={"start_urls": urls})`` overrides the class
+        attribute for this run only.
+        """
+
+        self.__dict__.update(spider_args)
         if not getattr(self, "name", ""):
             self.name = type(self).__name__
 
@@ -185,8 +194,8 @@ class Spider:
 
         Purser exhaustion (``PoolExhausted`` / ``PoolEmpty`` / ``QuotaExceeded``)
         is retried by the runtime; a lost lease (``LeaseLost`` family) recycles
-        the session. Call ``ctx.invalidate(outcome)`` when the resource is
-        unusable but no exception was raised.
+        the session. Call ``await ctx.invalidate(outcome)`` when the resource
+        is unusable but no exception was raised.
 
         In ``thread`` / ``process`` modes each worker's own Spider instance
         runs this hook once per session.

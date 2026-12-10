@@ -23,7 +23,7 @@ pip install -e .[dev]
 
 | extra | 内容 |
 | --- | --- |
-| `resources` | `pypurser>=0.8`，启用资源租约 |
+| `resources` | `pypurser>=0.9.1`，启用资源租约 |
 | `dev` | `pytest`、`pytest-asyncio`、`ruff` |
 | `docs` | `mkdocs-material`，构建本文档站 |
 
@@ -38,7 +38,7 @@ pcrawl --version
 python -c "import pcrawl; print(pcrawl.__version__)"
 ```
 
-预期输出包含 `pcrawl 0.3.0` 与 `0.3.0`。
+预期输出包含 `pcrawl 0.4.0` 与 `0.4.0`。
 
 ## 构建文档
 

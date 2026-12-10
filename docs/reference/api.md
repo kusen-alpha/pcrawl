@@ -12,6 +12,7 @@ CrawlerEngine(
     settings: Settings | Mapping[str, Any] | None = None,
     *,
     settings_module: str | ModuleType | None = None,
+    spider_args: Mapping[str, Any] | None = None,
     task_queue: TaskQueue | None = None,
     request_queue: RequestQueue | None = None,
     signals: SignalManager | None = None,
@@ -29,6 +30,8 @@ CrawlerEngine(
 | `run_async()` | 在已有事件循环中执行 |
 
 构造时会完成设置合并、模式解析和 `validate()`；`thread` / `process` 显式使用 `purser_mode="embedded"` 会立即报 `ConfigError`。
+
+`spider_args` 交给 Spider 构造函数，等价 Scrapy 的 `CrawlerProcess.crawl(MySpider, **kwargs)`：父实例与 `thread` / `process` 模式下每个 worker 的新实例都收到同一份参数。只接受 Spider 类；传入实例时再给 `spider_args` 会报 `ConfigError`。`process` 模式下参数需要可 pickle。
 
 - 仅在主线程安装 `SIGINT` / `SIGTERM` / `SIGBREAK` 处理器：收到信号后置停止事件，关闭原因记为 `"shutdown"`，并在 worker 退出时把在途条目 `nack` 回队列；
 - `process` 模式下 worker 进程异常退出且重启次数未超过 `WORKER_RESTART_LIMIT`（默认 `1`）时会重启该 worker，并立即回收它遗留的在途条目；超限后以 `WorkerError` 结束运行。
@@ -57,7 +60,7 @@ SpiderContext(
 | --- | --- |
 | `purser` | `start_resources` 返回的 purser 实例；`ctx.purser.pool(name)` 取池 |
 | `session` | 当前 `WorkerSession`；seed 阶段为 `None` |
-| `invalidate(outcome)` | 标记会话不可用；当前条目结束后回收会话 |
+| `await invalidate(outcome)` | 标记会话不可用；当前条目结束后回收会话 |
 | `user` | `session.user` 的快捷方式；无会话时访问会报 `ConfigError` |
 
 ## 数据对象
@@ -170,14 +173,14 @@ pcrawl 不导出任何资源包装类型；资源 API 全部来自 purser：
 | `EmbeddedPurser` | `purser` | `inline` / `async` 模式使用的进程内实现（`Purser` 的别名） |
 | `ProcessPurser` / `SyncProcessPurser` | `purser` | `thread` / `process` 模式使用的本地调度进程门面；worker 侧用对应的 `worker(address)` 入口连接 |
 | `ResourcePool` / `RemotePool` / `SyncRemotePool` | `purser` | `create_pool()` / `pool(name)` 的返回值；方法同名同形，`RemotePool` 全为 `async`，`SyncRemotePool` 为同步 |
-| `Lease` / `StatelessLease` / `RemoteLease` | `purser` | `pool.acquire()` 的返回值；`payload`、`resource`、`rid`、`used`、`outcome`、`release(...)` |
+| `Lease` / `StatelessLease` / `RemoteLease` | `purser` | `pool.acquire()` 的返回值；`payload`、`resource`、`rid`、`used`、`outcome`、`release(...)`、`ban(reason=...)` |
 | `AcquireRequest` / `UsageOutcome` | `purser` | 获取参数与归还结果枚举 |
 | 资源异常 | `purser` | `PoolEmpty`、`PoolExhausted`、`QuotaExceeded`、`NoSuitableResource`、`LeaseLost`、`LeaseExpired`、`LeaseRevoked` 等 |
 
 pcrawl 侧的约定：
 
 - `start_resources(*, mode)` 返回 `EmbeddedPurser` / `ProcessPurser` / `SyncProcessPurser` / `None`，引擎负责校验、启动与关闭；
-- worker 内通过 `ctx.purser.pool(name)`（即 purser 的 `get_pool` 别名）访问池，直接用原生的 `acquire()` / `upsert()` / `admin.ban()` 等方法；
+- worker 内通过 `ctx.purser.pool(name)`（即 purser 的 `get_pool` 别名）访问池，直接用原生的 `acquire()` / `upsert()` 等方法；租约生命周期（`mark_used` / `renew` / `release` / `ban`）都在租约本身上完成，异步钩子里 `await`、同步钩子里直接调用；
 - 需要框架代管的租约放入 `ctx.session.leases`，会话结束时自动 `release`；
 - 引擎识别 purser 的“无资源”异常做打开会话重试，识别“租约丢失”异常做会话重建；不转换异常类型。
 
@@ -190,9 +193,8 @@ pcrawl 侧的约定：
 | `id` / `worker_id` | 会话与 worker 标识 |
 | `leases` / `user` | 池名 → 租约；会话本地状态 |
 | `cookies` | 会话级 `CookieJar`；由下载器读写，随会话销毁而丢弃 |
-| `release(name, *, outcome=None)` | 释放并移除单个租约；`outcome` 为关键字参数 |
-| `release_all(*, outcome=None)` | 释放全部租约；单个失败只记日志 |
-| `invalidate(outcome)` | 标记会话失效，当前条目收尾后重建 |
+| `await release_all(*, outcome=None)` | 释放全部租约；单个失败只记日志 |
+| `await invalidate(outcome)` | 标记会话失效，当前条目收尾后重建 |
 | `invalidated` / `outcome` | 失效标记与回收原因 |
 
 ## 队列
@@ -338,6 +340,20 @@ configure_logging(engine.settings)
 ### `log_stats(stats, spider=None)`
 
 按当前计数输出一行 INFO 统计，引擎在 `STATS_INTERVAL > 0` 时周期调用。
+
+## 命令行入口
+
+### `pcrawl.cmdline.execute(argv=None)`
+
+从 Python 调用完整 CLI（项目定位、参数解析、`-a` 传参、退出码均与 `pcrawl` 命令一致），对应 Scrapy 的 `scrapy.cmdline.execute`：
+
+```python
+from pcrawl.cmdline import execute
+
+execute(["pcrawl", "crawl", "example", "-a", "region=sh", "--json"])
+```
+
+`argv` 包含程序名，省略时读取 `sys.argv`；结束时抛出 `SystemExit(code)`。CLI 的 `-a NAME=VALUE` 与 `CrawlerEngine(spider_args=...)` 是同一机制。
 
 ## 错误
 

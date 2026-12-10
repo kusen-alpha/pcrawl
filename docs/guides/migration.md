@@ -18,6 +18,9 @@ pcrawl 的编写体验刻意贴近 Scrapy：同样的 Spider、Request/Response�
 | `ITEM_PIPELINES = {Cls: 300}` | `ITEM_PIPELINES = {Cls: 300}` | 数值越小越先执行（与 Scrapy 相同） |
 | `DOWNLOADER_MIDDLEWARES` | `DOWNLOADER_MIDDLEWARES` | 请求阶段升序、响应阶段降序 |
 | `custom_settings` | `custom_settings` | 由类属性覆盖项目设置 |
+| `CrawlerProcess.crawl(MySpider, k=v)` | `CrawlerEngine(MySpider, spider_args={"k": v})` | 参数写入 Spider 实例 |
+| `scrapy crawl name -a k=v` | `pcrawl crawl name -a k=v` | 值按 Python 字面量解析 |
+| `scrapy.cmdline.execute([...])` | `pcrawl.cmdline.execute([...])` | 脚本内执行完整 CLI，抛 `SystemExit` |
 | `settings.py` | 项目设置模块 + `-s KEY=VALUE` | 分层：项目 → `custom_settings` → 显式覆盖 |
 | `Scheduler` + `DupeFilter` | 任务/请求队列 + 指纹去重 | 见 [队列与持久化](queues.md) |
 | `CloseSpider(reason)` | `CloseSpider(reason)` | 关闭原因进入 `close_spider(reason)` |
@@ -31,7 +34,7 @@ pcrawl 的编写体验刻意贴近 Scrapy：同样的 Spider、Request/Response�
 | `CONCURRENT_REQUESTS_PER_DOMAIN` | `CONCURRENT_REQUESTS_PER_DOMAIN`（0 表示不限） |
 | `DOWNLOAD_DELAY` / `RANDOMIZE_DOWNLOAD_DELAY` | 同名 |
 | `DOWNLOAD_TIMEOUT` | 同名 |
-| `USER_AGENT` | 同名（默认 `pcrawl/0.3`） |
+| `USER_AGENT` | 同名（默认 `pcrawl/0.4`） |
 | `ROBOTSTXT_OBEY` | 同名（默认 `False`，经统一下载器抓取并缓存） |
 | `RETRY_TIMES` | `REQUEST_MAX_RETRIES` |
 | `RETRY_HTTP_CODES` | `REQUEST_RETRY_HTTP_CODES` |
@@ -90,3 +93,23 @@ def parse(self, response, ctx):       # 需要统计、设置或资源时
 | 丢弃观测 | 新增 `on_task_dropped` / `on_request_dropped` 钩子与 `TASK_DROPPED` / `REQUEST_DROPPED` 信号 |
 
 完整设置列表见 [配置项](../reference/configuration.md)。
+
+## 从 0.3 升级到 0.4
+
+0.4 对齐 purser 0.9 的租约范式，并新增本地用量计数。
+
+| 项 | 变化 |
+| --- | --- |
+| 依赖 | `pypurser>=0.9.1` |
+| 租约语法 | 租约的 `renew()` / `release()` 与所属钩子同范式：异步钩子直接 `await`，同步钩子直接调用；不再需要 `_maybe_await` 之类的双态辅助函数 |
+| 同步 worker 租约 | `SyncProcessPurser` 的 worker 句柄返回 `SyncRemotePool`，其租约是 `SyncRemoteLease`（阻塞）；`ProcessPurser` 返回可 `await` 的 `RemoteLease`。多线程 / 多进程模式由父对象风格决定 |
+| 用量计数 | 新增 `await lease.mark_used(n=1)`（同步钩子里 `lease.mark_used(n=1)`）：累计 `used`，超过 `use_limit` 的调用抛 `LeaseLimitReached`（`used` 不变）。引擎自动以 `QUOTA_EXHAUSTED` 回收会话并重新排队当前条目，不消耗重试预算；不再需要手写 `lease.used = n` + `renew(used=...)` 的配额探测 |
+| 生命周期范式 | 租约的 `mark_used()` / `renew()` / `release()` / `ban()` 与所属钩子同范式：异步钩子全部 `await`，同步钩子全部直接调用；属性读写保持同步 |
+| 封禁 | 用 `await lease.ban(reason=...)` 一步完成“BANNED 归还 + 资源退役 + 撤销同资源其他租约”，不再手拼 `release(...)` + `pool.admin.ban(...)` |
+| 默认 UA | `USER_AGENT` 默认值改为 `pcrawl/0.4` |
+
+迁移要点：
+
+- 删除 `_maybe_await` 一类的辅助函数，按钩子范式直接写 `await lease.release(...)`（异步）或 `lease.release(...)`（同步）；
+- 把 `lease.used = n` 加 `await lease.renew(used=n)` 的写法换成 `await lease.mark_used()`（同步钩子去掉 `await`）；
+- 捕获 `LeaseLimitReached` 的自定义逻辑可以删掉：未捕获即由引擎按用量到顶处理，见[资源会话](resources.md)的“用量到顶”一节。

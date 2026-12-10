@@ -18,6 +18,7 @@ logger = logging.getLogger("pcrawl.purser")
 
 _EXHAUSTED = ("PoolEmpty", "PoolExhausted", "QuotaExceeded", "NoSuitableResource")
 _LEASE_LOST = ("LeaseLost", "LeaseExpired", "LeaseRevoked")
+_LIMIT = ("LeaseLimitReached",)
 
 
 def _purser() -> Any:
@@ -81,6 +82,19 @@ def lease_lost_errors() -> tuple[type[BaseException], ...]:
 
     module = _purser()
     return tuple(getattr(module, name) for name in _LEASE_LOST)
+
+
+def limit_errors() -> tuple[type[BaseException], ...]:
+    """Exceptions that mean "this lease hit its use limit"; recycle it."""
+
+    module = _purser()
+    return tuple(getattr(module, name) for name in _LIMIT)
+
+
+def quota_outcome() -> Any:
+    """Release outcome used when a session retired a maxed-out resource."""
+
+    return _purser().UsageOutcome.QUOTA_EXHAUSTED
 
 
 def validate_purser(purser: Any, *, mode: str, purser_mode: str) -> None:

@@ -65,7 +65,7 @@ from .spider import (
 from .stats import Stats
 from .task import Task
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "ITEM_SCRAPED",

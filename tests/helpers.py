@@ -33,6 +33,20 @@ class ProcessItemSpider(MultiProcessSpider):
         yield Item(index=task.payload["index"], worker=ctx.worker_id)
 
 
+class ProcessArgsSpider(MultiProcessSpider):
+    name = "process-args"
+    count = 4
+    tag = "unset"
+
+    def start_tasks(self):
+        for index in range(self.count):
+            yield Task(payload={"index": index})
+
+    def start_requests(self, task, ctx):
+        ctx.stats.inc(f"arg.{self.tag}")
+        yield Item(index=task.payload["index"], tag=self.tag)
+
+
 class ProcessLifecycleSpider(MultiProcessSpider):
     name = "process-lifecycle"
     count = 4

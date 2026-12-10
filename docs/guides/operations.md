@@ -134,7 +134,7 @@ def parse(self, response, ctx):
 - 资源池参数不经过 `Settings`：在 `start_resources` 里直接 `create_pool(..., wait_timeout=...)`；单次 `acquire` 可用 `AcquireRequest(timeout=...)` 覆盖等待上限。
 - 池暂无资源时抛 purser 的 `PoolEmpty` / `PoolExhausted` / `QuotaExceeded` / `NoSuitableResource`，worker 等待 0.5 秒后重试打开会话，最多 `RESOURCE_RETRIES` 次；超过后 worker 退出。若运行结束时队列仍有未完成条目，`run()` 抛 `ResourceUnavailable`，不会误报 `finished`。
 - 租约续租由 purser 负责（TTL、心跳、`use_limit` 判定都在池内）；租约丢失抛 `LeaseLost` / `LeaseExpired` / `LeaseRevoked`，worker 回收会话并在当前条目上重试。
-- 不想打断当前条目时调用 `ctx.invalidate(outcome)`：当前 task/request 收尾后关闭会话并重新 `open_session`。
+- 不想打断当前条目时调用 `await ctx.invalidate(outcome)`：当前 task/request 收尾后关闭会话并重新 `open_session`。
 - 自定义资源类（adapter 的 `resource_class`）必须可从 `module:qualname` 导入；无法导入时 worker 只记录 warning，该 kind 的租约按基础 `Resource` 还原，此时只保证 `payload` 可用。
 - 长阻塞的同步浏览器操作应放进 `asyncio.to_thread`，避免阻塞 worker 事件循环。
 - 显式 `PURSER_MODE="embedded"` 不能用于 `thread` / `process`，启动时会报 `ConfigError`。

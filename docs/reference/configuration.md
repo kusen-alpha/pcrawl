@@ -57,7 +57,7 @@ Settings.load(
 | `autothrottle_start_delay` | `float` | `1.0` | 自适应延迟初始值 |
 | `autothrottle_max_delay` | `float` | `60.0` | 自适应延迟上限 |
 | `callback_exceptions_fatal` | `bool` | `False` | 回调异常默认记录并继续；`True` 时向上抛出 |
-| `user_agent` | `str` | `pcrawl/0.3` | 默认 UA，同时用于 robots.txt 的 `User-Agent` 匹配 |
+| `user_agent` | `str` | `pcrawl/0.4` | 默认 UA，同时用于 robots.txt 的 `User-Agent` 匹配 |
 | `trust_env` | `bool` | `False` | httpx 是否读取代理环境变量 |
 | `shutdown_timeout` | `float` | `30.0` | process 优雅退出等待（含重启后收敛） |
 | `worker_restart_limit` | `int` | `1` | process worker 异常退出后的重启次数；耗尽后抛 `WorkerError` |

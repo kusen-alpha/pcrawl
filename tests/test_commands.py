@@ -121,6 +121,79 @@ def test_crawl_runs_from_project_subdirectory(
     assert "pcrawl finished:" in capsys.readouterr().out
 
 
+def test_crawl_passes_spider_args(tmp_path, monkeypatch, capsys) -> None:
+    project = _startproject(tmp_path)
+    _write_spider(
+        project,
+        "demo_proj",
+        "arged",
+        "from pcrawl import Item, Spider, Task\n\n\n"
+        "class ArgedSpider(Spider):\n"
+        "    name = 'arged'\n"
+        "    region = 'cn'\n"
+        "    limit = 0\n\n"
+        "    def start_tasks(self):\n"
+        "        yield Task(payload={})\n\n"
+        "    def start_requests(self, task, ctx):\n"
+        "        ctx.stats.inc(f'arg.{self.region}.{self.limit}')\n"
+        "        yield Item(region=self.region)\n",
+    )
+    monkeypatch.chdir(project)
+
+    assert (
+        main(["crawl", "arged", "-a", "region=sh", "-a", "limit=2", "--json", "--nolog"])
+        == 0
+    )
+
+    assert '"arg.sh.2": 1' in capsys.readouterr().out
+
+
+def test_crawl_rejects_malformed_spider_arg(tmp_path, monkeypatch, capsys) -> None:
+    project = _startproject(tmp_path)
+    _write_spider(
+        project,
+        "demo_proj",
+        "noop",
+        "from pcrawl import Spider\n\n\n"
+        "class NoopSpider(Spider):\n"
+        "    name = 'noop'\n",
+    )
+    monkeypatch.chdir(project)
+
+    assert main(["crawl", "noop", "-a", "region", "--nolog"]) == 1
+    assert "-a expects NAME=VALUE" in capsys.readouterr().err
+
+
+def test_execute_runs_cli_and_exits_with_code(tmp_path, monkeypatch) -> None:
+    from pcrawl.cmdline import execute
+
+    project = _startproject(tmp_path)
+    _write_spider(
+        project,
+        "demo_proj",
+        "noop",
+        "from pcrawl import Spider\n\n\n"
+        "class NoopSpider(Spider):\n"
+        "    name = 'noop'\n",
+    )
+    monkeypatch.chdir(project)
+
+    with pytest.raises(SystemExit) as excinfo:
+        execute(["pcrawl", "crawl", "noop", "--nolog"])
+    assert excinfo.value.code == 0
+
+
+def test_execute_propagates_failure_code(tmp_path, monkeypatch, capsys) -> None:
+    from pcrawl.cmdline import execute
+
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(SystemExit) as excinfo:
+        execute(["pcrawl", "list"])
+    assert excinfo.value.code == 1
+    assert "not inside a pcrawl project" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "argv",
     [

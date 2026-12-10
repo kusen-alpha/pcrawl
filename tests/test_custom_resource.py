@@ -290,11 +290,8 @@ class _BanSpider(AsyncSpider):
 
     async def start_requests(self, task, ctx):
         if task.payload["index"] == 0:
-            pool = ctx.purser.pool("device")
-            lease = ctx.session.leases["device"]
-            await pool.admin.ban(lease.rid, reason="banned in test")
-            await ctx.session.release("device", outcome=UsageOutcome.BANNED)
-            ctx.invalidate(UsageOutcome.BANNED)
+            await ctx.session.leases["device"].ban(reason="banned in test")
+            await ctx.invalidate(UsageOutcome.BANNED)
         yield Item(index=task.payload["index"], device=ctx.session.user.get("device"))
 
 
@@ -534,3 +531,58 @@ def test_lease_lost_requeues_without_consuming_retry_budget():
     assert stats.get("request_retried", 0) == 0
     assert seen == [200, 200]
     assert requests[0].retries == 0
+
+
+def test_lease_limit_recycles_session_with_quota_outcome():
+    seen = []
+    reasons = []
+    requests = []
+
+    with _JsonServer() as server:
+
+        class LeaseLimitSpider(AsyncSpider):
+            name = "lease-limit"
+
+            async def start_resources(self, *, mode):
+                ps = purser.EmbeddedPurser()
+                ps.register_adapter(DeviceAdapter())
+                ps.create_pool(
+                    "device",
+                    "device",
+                    acquire_mode="lease",
+                    max_slots=1,
+                    usage_quota=10,
+                )
+                await ps.pool("device").upsert(
+                    [{"id": "device-1", "serial": "serial-1"}],
+                    import_validate="on_import",
+                )
+                return ps
+
+            async def open_session(self, ctx):
+                ctx.session.leases["device"] = await ctx.purser.pool(
+                    "device"
+                ).acquire(AcquireRequest(use_limit=1, timeout=5))
+
+            def close_session(self, ctx, reason):
+                reasons.append(reason)
+
+            def start_requests(self):
+                request = Request(server.base_url + "/")
+                requests.append(request)
+                yield request
+
+            async def parse(self, response, ctx):
+                seen.append(response.status)
+                if len(seen) == 1:
+                    await ctx.session.leases["device"].mark_used()
+                    await ctx.session.leases["device"].mark_used()
+                yield Item(ok=True)
+
+        stats = CrawlerEngine(LeaseLimitSpider, _fast_settings()).run()
+
+    assert stats["item_scraped"] == 1
+    assert stats.get("request_retried", 0) == 0
+    assert seen == [200, 200]
+    assert requests[0].retries == 0
+    assert reasons[0] == "quota_exhausted:LeaseLimitReached"

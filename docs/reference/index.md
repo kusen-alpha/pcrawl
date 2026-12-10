@@ -51,4 +51,4 @@ from pcrawl import AsyncSpider, CrawlerEngine, Item
 
 ## 版本
 
-当前文档对应 pcrawl `0.3.0`。0.x 阶段接口仍可能调整；破坏性变更会写入发布说明。
+当前文档对应 pcrawl `0.4.0`。0.x 阶段接口仍可能调整；破坏性变更会写入发布说明。

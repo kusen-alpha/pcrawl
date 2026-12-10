@@ -50,7 +50,7 @@ class AccountSpider(Spider):
 | 句柄注入 | runtime 按 mode 把真 purser 句柄挂到 `ctx.purser`：`inline` / `async` 使用父进程同一对象；`thread` / `process` 使用官方入口，父对象决定风格——`ProcessPurser` → `ProcessPurser.worker()`，`SyncProcessPurser` → `SyncProcessPurser.worker()`（地址走 `PURSER_LOCAL_SCHEDULER`） |
 | 访问方式 | 删除 `ctx.get_pool` / `ctx.get_lease`，业务代码直接 `ctx.purser.pool(name).acquire(...)` |
 | 请求级资源 | 删除 `Request.resources` 声明与自动获取，业务代码自行 acquire / release |
-| 会话 | `WorkerSession` 保留为精简会话：真 `Lease` 字典、`user` 字段、`invalidate`、`release(name, outcome)` 与 `release_all`；心跳、`lease_lost`、`lease()` 上下文管理器删除 |
+| 会话 | `WorkerSession` 保留为精简会话：真 `Lease` 字典、`user` 字段、`invalidate` 与 `release_all`；心跳、`lease_lost`、`lease()` 上下文管理器删除 |
 | 会话钩子 | `open_session` / `close_session` 保留，属于爬虫领域概念 |
 
 ```python
@@ -74,8 +74,8 @@ class AccountSpider(Spider):
 | --- | --- |
 | `PoolExhausted`、`PoolEmpty`、`QuotaExceeded`、`NoSuitableResource` | 等待后重试打开会话 |
 | `LeaseLost`、`LeaseExpired`、`LeaseRevoked` | 立即换资源重试：当前 task/request 直接回队列，不消耗重试预算 |
-| 封号 | `release(outcome=UsageOutcome.BANNED)` 配合 `pool.admin.ban(rid, reason=...)`，并以 `LeaseLost` 触发换号 |
-| `session.invalidate(outcome)` | 保留为非抛异常路径 |
+| 封号 | `await lease.ban(reason=...)`：BANNED 归还 + 资源退役 + 撤销同资源其他租约；配合 `await ctx.invalidate(outcome)` 触发换号 |
+| `await ctx.invalidate(outcome)` | 保留为非抛异常路径；`ctx.session.invalidate(outcome)` 为同一动作的会话级入口 |
 
 ## 回流 purser 的改动
 

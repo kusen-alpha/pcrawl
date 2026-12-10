@@ -35,6 +35,7 @@ from tests.helpers import (
     AutoProcessSessionSpider,
     AutoSessionSpider,
     AutoThreadSessionSpider,
+    ProcessArgsSpider,
     ProcessCloseSpider,
     ProcessHttpSpider,
     ProcessItemSpider,
@@ -214,6 +215,59 @@ def test_process_mode_uses_shared_memory_queue_and_aggregates_stats():
     assert stats["task_received"] == ProcessItemSpider.count
     assert stats["task_succeeded"] == ProcessItemSpider.count
     assert stats["item_scraped"] == ProcessItemSpider.count
+
+
+def test_spider_args_are_passed_to_inline_spider():
+    class ArgsSpider(Spider):
+        name = "args"
+        count = 1
+
+        def __init__(self, count=1, **kwargs):
+            super().__init__(**kwargs)
+            self.count = count
+
+        def start_tasks(self):
+            for index in range(self.count):
+                yield Task(payload={"index": index})
+
+        def start_requests(self, task, ctx):
+            yield Item(index=task.payload["index"])
+
+    stats = CrawlerEngine(
+        ArgsSpider, _fast_settings(), spider_args={"count": 3}
+    ).run()
+    assert stats["item_scraped"] == 3
+
+
+def test_spider_args_reach_thread_worker_instances():
+    class ArgsSpider(MultiThreadSpider):
+        name = "thread-args"
+        tag = "unset"
+
+        def start_tasks(self):
+            yield Task(payload={"n": 1})
+
+        def start_requests(self, task, ctx):
+            ctx.stats.inc(f"arg.{self.tag}")
+            yield Item(tag=self.tag)
+
+    stats = CrawlerEngine(
+        ArgsSpider, _fast_settings(workers=2), spider_args={"tag": "sh"}
+    ).run()
+    assert stats["arg.sh"] == 1
+
+
+def test_spider_args_reach_process_worker_instances():
+    stats = CrawlerEngine(
+        ProcessArgsSpider, _fast_settings(workers=2), spider_args={"tag": "sh"}
+    ).run()
+    assert stats["task_succeeded"] == ProcessArgsSpider.count
+    assert stats["arg.sh"] == ProcessArgsSpider.count
+
+
+def test_spider_args_require_a_spider_class():
+    with pytest.raises(ConfigError, match="spider_args"):
+        CrawlerEngine(_ItemSpider(), _fast_settings(), spider_args={"count": 2})
 
 
 def test_process_mode_uses_shared_request_queue():

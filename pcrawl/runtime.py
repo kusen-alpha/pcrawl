@@ -21,7 +21,9 @@ from .purser_support import (
     PurserHandoff,
     exhausted_errors,
     lease_lost_errors,
+    limit_errors,
     open_worker_purser,
+    quota_outcome,
 )
 from .queue import RequestQueue, TaskQueue
 from .robots import RobotsPolicy, bypasses_robots
@@ -106,6 +108,8 @@ class WorkerRuntime:
         self.robots: RobotsPolicy | None = None
         self._exhausted: tuple[type[BaseException], ...] = ()
         self._lease_lost: tuple[type[BaseException], ...] = ()
+        self._limit: tuple[type[BaseException], ...] = ()
+        self._session_abort: tuple[type[BaseException], ...] = ()
         self._inflight_tasks: dict[str, Task] = {}
         self._inflight_requests: dict[str, Request] = {}
         self._heartbeat_task: asyncio.Task[None] | None = None
@@ -113,6 +117,8 @@ class WorkerRuntime:
         if purser is not None:
             self._exhausted = exhausted_errors()
             self._lease_lost = lease_lost_errors()
+            self._limit = limit_errors()
+            self._session_abort = self._lease_lost + self._limit
 
     def stop(self) -> None:
         self._stop = True
@@ -245,6 +251,8 @@ class WorkerRuntime:
         )
         self._exhausted = exhausted_errors()
         self._lease_lost = lease_lost_errors()
+        self._limit = limit_errors()
+        self._session_abort = self._lease_lost + self._limit
         return self.purser
 
     async def _pending_size(self) -> int:
@@ -262,7 +270,7 @@ class WorkerRuntime:
             except self._lease_lost as exc:
                 attempts += 1
                 logger.warning("session resource lost during open: %s", exc)
-            except self._exhausted as exc:
+            except (self._exhausted + self._limit) as exc:
                 attempts += 1
                 logger.info("waiting for resources: %s", exc)
             if attempts > max_attempts:
@@ -282,6 +290,9 @@ class WorkerRuntime:
         ctx = self._context(session)
         try:
             await call_maybe_ctx(self.spider.open_session, ctx)
+        except self._limit:
+            await session.release_all(outcome=quota_outcome())
+            raise
         except BaseException:
             await session.release_all()
             raise
@@ -385,10 +396,10 @@ class WorkerRuntime:
                 self._inflight_tasks[item.id] = item
                 try:
                     await self._process_task(item, ctx)
-                except self._lease_lost as exc:
-                    self._invalidate_session(session, exc)
+                except self._session_abort as exc:
+                    await self._invalidate_session(session, exc)
                     await self.task_queue.nack(item, delay=0.0)
-                    logger.warning("task %s requeued after lease loss: %s", item.id, exc)
+                    logger.warning("task %s requeued after session abort: %s", item.id, exc)
                     return
                 except Exception as exc:
                     await self._retry_or_drop(item, exc, ctx)
@@ -402,11 +413,11 @@ class WorkerRuntime:
             except IgnoreRequest:
                 self.stats.inc("request_ignored")
                 await self.request_queue.ack(item)
-            except self._lease_lost as exc:
-                self._invalidate_session(session, exc)
+            except self._session_abort as exc:
+                await self._invalidate_session(session, exc)
                 await self.request_queue.nack(item, delay=0.0)
                 logger.warning(
-                    "request %s requeued after lease loss: %s", item.url, exc
+                    "request %s requeued after session abort: %s", item.url, exc
                 )
                 return
             except Exception:
@@ -415,9 +426,15 @@ class WorkerRuntime:
             finally:
                 self._inflight_requests.pop(item.id, None)
 
-    def _invalidate_session(self, session: WorkerSession, exc: BaseException) -> None:
-        session.invalidate()
-        self._session_close_reason = f"lease_lost:{type(exc).__name__}"
+    async def _invalidate_session(
+        self, session: WorkerSession, exc: BaseException
+    ) -> None:
+        if isinstance(exc, self._limit):
+            await session.invalidate(quota_outcome())
+            self._session_close_reason = f"quota_exhausted:{type(exc).__name__}"
+        else:
+            await session.invalidate()
+            self._session_close_reason = f"lease_lost:{type(exc).__name__}"
 
     @staticmethod
     def _recycle_reason(session: WorkerSession) -> str | None:
@@ -522,7 +539,7 @@ class WorkerRuntime:
             self.stats.inc("request_ignored")
             await self.request_queue.ack(request)
             return
-        except self._lease_lost:
+        except self._session_abort:
             raise
         except Exception as exc:
             await self._on_request_error(request, exc, ctx)
@@ -560,7 +577,7 @@ class WorkerRuntime:
             self.stats.inc("request_ignored")
             await self.request_queue.ack(request)
             return
-        except self._lease_lost:
+        except self._session_abort:
             raise
         except Exception as exc:
             await self.request_queue.ack(request)
@@ -680,7 +697,7 @@ class WorkerRuntime:
                 await self.request_queue.ack(request)
                 self.request_close(close_exc.reason)
                 return
-            except self._lease_lost:
+            except self._session_abort:
                 raise
             except Exception:
                 logger.exception("errback failed for request %s", request.url)

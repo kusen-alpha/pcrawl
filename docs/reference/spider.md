@@ -27,6 +27,28 @@ self.logger.info("handling %s", response.url)
 | `MultiThreadSpider` | `thread` |
 | `MultiProcessSpider` | `process` |
 
+## 构造参数
+
+`Spider.__init__(**spider_args)` 把参数写入实例属性，与 Scrapy 的 spider arguments 相同；库方式启动时由 `CrawlerEngine(spider_args={...})` 传入：
+
+```python
+class ListSpider(AsyncSpider):
+    name = "list"
+
+    def __init__(self, region: str = "cn", **kwargs):
+        super().__init__(**kwargs)
+        self.region = region
+
+engine = CrawlerEngine(ListSpider, {"workers": 4}, spider_args={"region": "sh"})
+```
+
+- 参数只作用于本次运行：覆盖类属性（例如 `start_urls`）而不修改类本身；
+- `thread` / `process` 模式下每个 worker 用同一份参数新建自己的 Spider 实例；
+- `process` 模式的参数随 worker 启动配置跨进程传递，需要可 pickle；
+- 传入 Spider 实例时不能再给 `spider_args`，引擎会报 `ConfigError`。
+
+CLI 用 `-a NAME=VALUE` 传同样的参数（值按 `-s` 的字面量规则解析）；脚本里也可以调用 `pcrawl.cmdline.execute` 走完整 CLI。
+
 ## 钩子总览
 
 | 钩子 | 调用位置 | 时机 |
@@ -163,7 +185,7 @@ def close_session(self, ctx, reason):
 - 池随时可用 `ctx.purser.pool(name)` 取到，行为与单独使用 purser 完全一致；
 - purser 的 `PoolEmpty` / `PoolExhausted` / `QuotaExceeded` / `NoSuitableResource` 会让 worker 等待后重试打开会话，最多 `resource_retries` 次；
 - purser 的 `LeaseLost` / `LeaseExpired` / `LeaseRevoked` 会让 worker 回收会话并在新条目上重试；
-- 资源不可用但不想抛异常时，调用 `ctx.invalidate(outcome)`（或 `ctx.session.invalidate(outcome)`）：当前 task/request 收尾后回收会话；
+- 资源不可用但不想抛异常时，调用 `await ctx.invalidate(outcome)`（或 `await ctx.session.invalidate(outcome)`）：当前 task/request 收尾后回收会话；
 - 浏览器登录等长阻塞的同步工作请用 `await asyncio.to_thread(...)` 包一层，否则会阻塞 worker 事件循环；
 - `close_session` 抛异常只记日志，租约仍会释放；
 - 每个会话持有自己的 CookieJar（`ctx.session.cookies`）：下载器自动在请求上应用它，并把响应的 `Set-Cookie` 写入其中；`Response.cookies` 只是当前响应的原始 `Set-Cookie` 头元组，需要累积状态时读 `ctx.session.cookies`；
@@ -295,7 +317,7 @@ worker 全部结束后在父实例调用一次。`reason` 取值：
 | `stats` / `signals` | 当前 worker 的统计与信号 |
 | `worker_id` | worker 标识 |
 | `runtime` / `downloader` | 内部运行时与下载器 |
-| `ctx.invalidate(outcome)` | 标记会话不可用；当前条目结束后回收会话 |
+| `await ctx.invalidate(outcome)` | 标记会话不可用；当前条目结束后回收会话 |
 | `ctx.user` | `session.user` 的快捷方式；无会话时访问会报 `ConfigError` |
 
 ### `WorkerSession`
@@ -306,7 +328,6 @@ worker 全部结束后在父实例调用一次。`reason` 取值：
 | `leases` | 池名 → purser 租约（`Lease` / `RemoteLease`） |
 | `user` | worker 本地可变状态 |
 | `cookies` | 会话级 `CookieJar`，由下载器自动应用与更新；会话结束即丢弃 |
-| `release(name, *, outcome=None)` | 释放单个租约并从字典移除；`outcome` 为关键字参数 |
-| `release_all(*, outcome=None)` | 释放全部租约；单个失败只记日志 |
-| `invalidate(outcome)` | 标记会话不可用；当前条目收尾后回收会话（不抛异常） |
+| `await release_all(*, outcome=None)` | 释放全部租约；单个失败只记日志 |
+| `await invalidate(outcome)` | 标记会话不可用；当前条目收尾后回收会话（不抛异常） |
 | `invalidated` / `outcome` | 已调用 `invalidate` 及其 outcome |

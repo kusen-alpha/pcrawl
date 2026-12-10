@@ -77,6 +77,7 @@ class MyspiderSpider(Spider):
 | 参数 | 说明 |
 | --- | --- |
 | `NAME` | 位置参数，`SPIDER_MODULES` 中注册的 spider 名 |
+| `-a NAME=VALUE` | 向 Spider 构造传参，可重复；写入实例属性，规则与 `-s` 相同 |
 | `--workers N` | 各模式的 runtime 数（协程/线程/进程） |
 | `--purser {auto,off,embedded,local}` | `purser_mode` 校验策略 |
 | `--keep-alive` | worker 队列空时保持常驻 |
@@ -119,6 +120,12 @@ pcrawl crawl my-spider \
 1. 忽略大小写后等于 `true` / `false` → `bool`；
 2. 尝试 `ast.literal_eval`，支持数字、字符串、元组、列表、字典等 Python 字面量；
 3. 都失败则按原字符串保存。
+
+`-a` 的 `VALUE` 使用同一套解析规则，参数最终进入 `CrawlerEngine(spider_args=...)`，写入 Spider 实例属性：
+
+```bash
+pcrawl crawl my-spider -a region=sh -a page_limit=20 -a start_urls="('https://example.com/?p=2',)"
+```
 
 命令行日志开关优先于同名的 `-s`：`--loglevel` 会同时设置 `LOG_LEVEL` 和 `LOG_ENABLED=True`；`--nolog` 会清空 `LOG_FILE` 并关闭日志。
 
@@ -232,3 +239,24 @@ stats = engine.run()
 ```
 
 `CrawlerEngine` 的第一个参数是 Spider 类或实例；CLI 只接受 `SPIDER_MODULES` 中注册的名字，不接受导入路径。
+
+## 在 Python 脚本中调用 CLI
+
+需要完整的命令行行为（项目定位、参数解析、退出码、`-a` 传参）时，用 `pcrawl.cmdline.execute`，对应 Scrapy 的 `scrapy.cmdline.execute`：
+
+```python
+from pcrawl.cmdline import execute
+
+execute(["pcrawl", "crawl", "example", "-a", "region=sh", "--json"])
+```
+
+`argv` 与 `sys.argv` 同形（含程序名）；省略时读取 `sys.argv`。命令结束时抛出带退出码的 `SystemExit`，与 `pcrawl` 命令一致。
+
+Windows 下如果这次运行会创建子进程（`process` 模式，或 purser 的 `local` 调度器等 `spawn` 场景），必须把 `execute(...)` 放进 `if __name__ == "__main__":` 保护。`spawn` 会重新导入主脚本，没有保护时子进程会在导入阶段重跑整个 CLI，表现为调度器等待超时：
+
+```python
+from pcrawl.cmdline import execute
+
+if __name__ == "__main__":
+    execute(["pcrawl", "crawl", "example"])
+```
