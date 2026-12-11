@@ -7,7 +7,7 @@
 <div class="pcrawl-hero">
   <img class="pcrawl-hero__logo" src="assets/logo.svg" alt="">
   <p class="pcrawl-hero__title">pcrawl</p>
-  <p class="pcrawl-hero__tagline">原生支持 purser 资源租约的 Scrapy 风格采集运行时。<br>同一套 Spider 写法，可选同步、异步、多线程与多进程；<br>账号、代理和浏览器对象仍由你的 Spider 子类掌控。</p>
+  <p class="pcrawl-hero__tagline">原生支持 purser 资源租约的 Scrapy 风格采集运行时。<br>语法自选同步或异步，运行自选 inline / thread / process；<br>账号、代理和浏览器对象仍由你的 Spider 子类掌控。</p>
   <p class="pcrawl-hero__actions">
     <a class="md-button md-button--primary" href="getting-started/install/">开始使用</a>
     <a class="md-button" href="getting-started/quickstart/">第一个 Spider</a>
@@ -24,12 +24,12 @@
 
 <div class="grid cards" markdown>
 
--   :material-swap-horizontal:{ .lg .middle } __执行模式由类决定__
+-   :material-swap-horizontal:{ .lg .middle } __语法与模式两条轴__
 
     ---
 
-    `Spider` / `AsyncSpider` / `MultiThreadSpider` / `MultiProcessSpider`
-    对应 inline、async、thread、process 四种模式，切换只需换基类。
+    基类决定语法（`Spider` / `SyncSpider`），`CrawlerEngine(mode=...)`
+    决定载体（inline / thread / process）；同一份业务代码可切换模式。
 
     [:octicons-arrow-right-24: 执行模式](guides/execution-modes.md)
 
@@ -54,7 +54,7 @@
     ---
 
     Downloader Middleware、Spider Middleware、Item Pipeline、信号与统计，
-    组件同时支持同步和 `async def`。
+    组件与蜘蛛同语法：异步蜘蛛用 `async def`，阻塞蜘蛛用 `def`。
 
     [:octicons-arrow-right-24: 中间件与 Pipeline](guides/components.md)
 
@@ -63,14 +63,14 @@
 ## 最小示例
 
 ```python title="spiders.py"
-from pcrawl import AsyncSpider, Item, Response
+from pcrawl import Item, Response, Spider
 
 
-class SimpleSpider(AsyncSpider):
+class SimpleSpider(Spider):
     name = "simple"
     start_urls = ("https://example.com/",)
 
-    def parse(self, response: Response):
+    async def parse(self, response: Response):
         yield Item(
             url=response.url,
             status=response.status,

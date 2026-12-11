@@ -24,6 +24,8 @@ class Task:
     retries: int = 0
     max_retries: int | None = None
     created_at: float = field(default_factory=time.time)
+    # Skips TASK_DEDUP filtering on queue put, like Request.dont_filter.
+    dont_filter: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -34,6 +36,7 @@ class Task:
             "retries": self.retries,
             "max_retries": self.max_retries,
             "created_at": self.created_at,
+            "dont_filter": self.dont_filter,
         }
 
     @classmethod
@@ -46,4 +49,5 @@ class Task:
             retries=int(data.get("retries") or 0),
             max_retries=data.get("max_retries"),
             created_at=float(data.get("created_at") or time.time()),
+            dont_filter=bool(data.get("dont_filter")),
         )

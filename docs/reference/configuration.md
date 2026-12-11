@@ -41,6 +41,8 @@ Settings.load(
 | `task_max_retries` | `int` | `3` | task 最大重试次数 |
 | `task_retry_delay` | `float` | `1.0` | task 重试延迟 |
 | `task_seed_high_watermark` | `int` | `1000` | `start_tasks` 流式生产的队列高水位；`0` 关闭背压 |
+| `task_dedup_ttl` | `float` | `0.0` | Task 指纹保留秒数；`0` 关闭 Task 去重 |
+| `task_dedup_capacity` | `int` | `1_000_000` | Task 去重指纹表条目上限；超限先清过期指纹，仍超限则按插入顺序淘汰；`0` 不限制 |
 | `request_high_watermark` | `int` | `0` | 请求队列背压：就绪条目达到高水位时暂停生产新请求；`0` 关闭，单 worker 不生效 |
 | `request_max_retries` | `int` | `2` | request 最大重试次数 |
 | `request_retry_delay` | `float` | `1.0` | request 基础延迟 |
@@ -74,7 +76,6 @@ Settings.load(
 | `spider_modules` | 任意列表声明 | `()` | 扫描 spider 类的模块，递归导入；`pcrawl crawl`/`list` 使用 |
 | `newspider_module` | `str \| None` | `None` | `pcrawl genspider` 生成文件的包 |
 | `item_pipelines` | 任意组件声明 | `()` | Item Pipeline |
-| `purser_mode` | `"auto" \| "off" \| "embedded" \| "local"` | `auto` | `start_resources` 返回值的校验策略 |
 | `resource_retries` | `int` | `3` | 单个 worker 连续打开会话失败（无资源 / 租约丢失）的重试上限 |
 | `mp_start_method` | `str` | `spawn` | multiprocessing 启动方式 |
 | `log_enabled` | `bool` | `True` | 关闭时 root handler 为 `NullHandler` |
@@ -110,6 +111,8 @@ Settings.load(
 | `TASK_MAX_RETRIES` | `task_max_retries` |
 | `TASK_RETRY_DELAY` | `task_retry_delay` |
 | `TASK_SEED_HIGH_WATERMARK` | `task_seed_high_watermark` |
+| `TASK_DEDUP_TTL` | `task_dedup_ttl` |
+| `TASK_DEDUP_CAPACITY` | `task_dedup_capacity` |
 | `REQUEST_HIGH_WATERMARK` | `request_high_watermark` |
 | `RETRY_HTTP_CODES` | `request_retry_http_codes` |
 | `RETRY_PRIORITY_ADJUST` | `request_retry_priority_adjust` |
@@ -137,7 +140,6 @@ Settings.load(
 | `SPIDER_MIDDLEWARES` | `spider_middlewares` |
 | `SPIDER_MODULES` | `spider_modules` |
 | `ITEM_PIPELINES` | `item_pipelines` |
-| `PURSER_MODE` | `purser_mode` |
 | `RESOURCE_RETRIES` | `resource_retries` |
 | `MP_START_METHOD` | `mp_start_method` |
 | `LOG_LEVEL` | `log_level` |
@@ -156,10 +158,10 @@ Settings.load(
 
 `validate()` 拒绝：
 
-- 未知的 `queue_order` / `purser_mode`；
+- 未知的 `queue_order`；
 - `workers < 1`；
 - 任一重试次数（`task_max_retries` / `request_max_retries` / `worker_restart_limit` / `resource_retries`）为负；
-- `task_seed_high_watermark < 0`；
+- `task_seed_high_watermark < 0`、`task_dedup_ttl < 0`、`task_dedup_capacity < 0`；
 - `request_high_watermark < 0`；
 - `request_retry_delay < 0`、`request_retry_max_delay < request_retry_delay`；
 - `request_dedup_ttl < 0`、`request_dedup_capacity < 0`；
@@ -170,10 +172,17 @@ Settings.load(
 - `process_stats_interval <= 0`；
 - `feed_encoding` 为空；
 - `log_level` 不是合法级别，或 `stats_interval < 0`；
-- 扩展区出现 `MODE` / `PCRAWL_MODE`；
-- 扩展区出现已移除的键（见下节）。
+- 扩展区出现 `MODE` / `PCRAWL_MODE`（执行模式只能是 `CrawlerEngine` 参数或 CLI `--mode`）；
+- 扩展区出现已移除的键（见下两节）。
 
-构造引擎时还会拒绝 `thread` / `process` + 显式 `purser_mode="embedded"`。
+## 已移除（0.4.0）
+
+| 已移除的键 | 报错提示 / 迁移方式 |
+| --- | --- |
+| `MODE` / `PCRAWL_MODE` | 执行模式上移为 `CrawlerEngine(mode=...)` 或 CLI `--mode`；删除该键 |
+| `PURSER_MODE` / `purser_mode` | 门面由 `start_resources(*, mode)` 返回，引擎按 (语法, 模式) 校验；删除该键 |
+
+资源池与 purser 后端参数不再通过 `Settings` 声明；在 `start_resources(self, *, mode)` 中按当前模式构造对应门面（`Purser` / `ThreadPurser` / `ProcessPurser` 及其 `Sync*` 版本）并调用它的 `create_pool(...)`。
 
 ## 已移除（0.3.0）
 
@@ -186,4 +195,4 @@ Settings.load(
 | `REDIS_KEY` | Redis 队列已在 0.3.0 移除；删除该键 |
 | `VISIBILITY_TIMEOUT` | 改用 `INFLIGHT_TIMEOUT` |
 
-资源池与 purser 后端参数不再通过 `Settings` 声明；在 `start_resources(self, *, mode)` 中直接构造 `EmbeddedPurser` / `ProcessPurser` / `SyncProcessPurser` 并调用它们的 `create_pool(...)`。
+资源池与 purser 后端参数不再通过 `Settings` 声明；在 `start_resources(self, *, mode)` 中直接构造 `Purser` / `ProcessPurser` / `SyncProcessPurser` 并调用它们的 `create_pool(...)`。

@@ -10,18 +10,20 @@ pcrawl 提供三类可插拔组件，全部通过 `Settings` 声明，每个 wor
 
 !!! note "每个 worker 一份实例"
     以类路径字符串或类声明时，每个 `WorkerRuntime` 启动时实例化一次；`thread` / `process`
-    的每个 worker 独立，`inline` / `async` 的多个 runtime 也各自一份。直接传组件实例时
+    的每个 worker 独立，`inline` 的多个 runtime 也各自一份。直接传组件实例时
     会原样复用：`thread` 模式下该实例被所有 worker 共享，需要隔离请改用类/路径声明。
+
+组件属于“用户代码”，必须与蜘蛛语法一致：`Spider` 的组件写 `async def`，`SyncSpider` 的组件写 `def`，双向交叉都会报 `SyntaxMismatch`。中间件与管道在构造时校验、统计导出器在启动时校验，运行期 `Caller` 再兜底；该异常永远致命，不会被当成普通组件错误忽略。
 
 ## 声明方式
 
 三种写法等价，都支持“类路径字符串 / 类 / 实例”：
 
 ```python
-from pcrawl import AsyncSpider, Settings
+from pcrawl import Settings, Spider
 
 
-class Spider(AsyncSpider):
+class ComponentSpider(Spider):
     name = "components"
 
     custom_settings = Settings(
@@ -112,9 +114,9 @@ class HeaderMiddleware:
 
 `process_response` / `process_exception` 返回 `Response`、`Request` 或 `None`（保持当前值）。异常链里返回 `Request` 会重新入队，返回 `Response` 表示已恢复。
 
-钩子签名支持带或不带 `ctx`，同步/异步均可。
+钩子签名支持带或不带 `ctx`；是否 `async` 由蜘蛛语法决定。
 
-资源不是请求级数据：租约与本地状态放在 `ctx.session.leases` / `ctx.session.user`，请求本身只带自己的字段。中间件签名带 `ctx` 时可直接用 `ctx.purser.pool(name)` 或读取 `ctx.session`；不要把资源实体塞进 `request.meta`，入队序列化无法保留它。
+资源不是请求级数据：租约与本地状态放在 `ctx.session.leases` / `ctx.session.user`，请求本身只带自己的字段。中间件签名带 `ctx` 时可直接用 `ctx.purser.get_pool(name)`（异步）或 `ctx.purser.pool(name)`（阻塞）或读取 `ctx.session`；不要把资源实体塞进 `request.meta`，入队序列化无法保留它。
 
 cookie 同样是会话级状态：下载器在发起请求前把 `ctx.session.cookies` 合并进 `Cookie` 头，并把响应的 `Set-Cookie` 写回同一个 jar，中间件无需重复处理。`response.cookies` 是本次响应的原始 `Set-Cookie` 头字符串元组，适合在 `process_response` 里做登录态/风控判定；它不包含会话此前累积的 cookie，需要累积值请读 `ctx.session.cookies`。
 
@@ -122,13 +124,15 @@ cookie 同样是会话级状态：下载器在发起请求前把 `ctx.session.co
 
 ## Spider 中间件
 
+以下示例跟随上文 `Spider`（异步语法）；`SyncSpider` 下把同样的钩子写成普通 `def`。
+
 ```python
 class RouteMiddleware:
-    def process_task(self, task, spider, ctx):
+    async def process_task(self, task, spider, ctx):
         task.route = task.payload.get("route", task.route)
         return task
 
-    def process_item(self, item, spider, ctx):
+    async def process_item(self, item, spider, ctx):
         item["source"] = spider.name
         return item
 ```
@@ -141,20 +145,22 @@ class RouteMiddleware:
 
 ## Item Pipeline
 
+以下示例跟随上文 `Spider`（异步语法）；`SyncSpider` 下把同样的钩子写成普通 `def`。
+
 ```python
 import json
 from pathlib import Path
 
 
 class CleanPipeline:
-    def open_spider(self, spider):
+    async def open_spider(self, spider):
         self.seen = set()
 
-    def process_item(self, item, spider, ctx):
+    async def process_item(self, item, spider, ctx):
         item["title"] = (item.get("title") or "").strip()
         return item
 
-    def close_spider(self, spider):
+    async def close_spider(self, spider):
         pass
 
 
@@ -166,15 +172,15 @@ class JsonlPipeline:
     def from_settings(cls, settings):
         return cls(settings.get("output_path", "items.jsonl"))
 
-    def open_spider(self, spider):
+    async def open_spider(self, spider):
         self.file = self.path.open("a", encoding="utf-8")
 
-    def process_item(self, item, spider, ctx):
+    async def process_item(self, item, spider, ctx):
         self.file.write(json.dumps(dict(item), ensure_ascii=False) + "\n")
         self.file.flush()
         return item
 
-    def close_spider(self, spider):
+    async def close_spider(self, spider):
         self.file.close()
 ```
 

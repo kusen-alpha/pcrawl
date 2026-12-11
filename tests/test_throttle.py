@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from pcrawl import AsyncSpider, CrawlerEngine, Item, Request, Settings, Task
+from pcrawl import CrawlerEngine, Item, Request, Settings, Spider, Task
 from pcrawl.throttle import InLoopThrottle, _Token
 
 
@@ -101,20 +101,20 @@ class _ConcurrencyServer:
 
 
 def _make_spider(server):
-    class SlowSpider(AsyncSpider):
+    class SlowSpider(Spider):
         name = "slow-domain"
 
-        def start_tasks(self):
+        async def start_tasks(self):
             for index in range(4):
                 yield Task(payload={"index": index})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Request(
                 server.base_url + f"/{task.payload['index']}",
                 callback="parse",
             )
 
-        def parse(self, response):
+        async def parse(self, response):
             yield Item(ok=True)
 
     return SlowSpider

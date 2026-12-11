@@ -37,12 +37,12 @@ sequenceDiagram
     participant P as purser
     participant Q as Queues
     participant W as Workers
-    E->>E: 合并 Settings、解析 execution_mode、validate
-    E->>E: start_resources(*, mode) → EmbeddedPurser / ProcessPurser / SyncProcessPurser / None
-    E->>P: 按 purser_mode 校验返回值并启动
+    E->>E: 合并 Settings、解析 mode / syntax、validate
+    E->>E: start_resources(*, mode) → 门面或 None
+    E->>P: 按 (语法, 模式) 矩阵校验门面并启动
     E->>E: open_spider()
     E->>Q: 打开任务/请求队列
-    E->>Q: start_tasks / 无参 start_requests 预填
+    E->>Q: start_tasks 流式灌入 Task
     E->>W: 启动 runtime（协程/线程/进程）
 ```
 
@@ -50,7 +50,7 @@ sequenceDiagram
 
 1. 资源先于队列和 worker；
 2. `open_spider` 在资源就绪后、worker 启动前；
-3. `start_tasks` / 零参数 `start_requests` 在无会话的 seed 上下文中执行（`ctx.session` 为 `None`）；
+3. `start_tasks` 在无会话的 seed 上下文中执行（`ctx.session` 为 `None`）；
 4. 队列打开后才开始 claim。
 
 ## 双队列调度
@@ -86,19 +86,23 @@ WorkerRuntime.run
     └── close_session: Spider.close_session → release_all
 ```
 
-会话租约由 Spider 在 `open_session(ctx)` 中通过 `ctx.purser.pool(name).acquire(...)` 获取并存入 `ctx.session.leases`，会话结束时框架统一 `release`；请求本身不携带资源，下载、callback / errback、yield 结果处理都在同一会话内完成。`ctx.session.user` 是 worker 本地状态，用于放客户端、浏览器上下文等不可序列化对象。
+会话租约由 Spider 在 `open_session(ctx)` 中通过 `await ctx.purser.get_pool(name)`（阻塞门面用 `ctx.purser.pool(name)`）获取并存入 `ctx.session.leases`，会话结束时框架统一 `release`；请求本身不携带资源，下载、callback / errback、yield 结果处理都在同一会话内完成。`ctx.session.user` 是 worker 本地状态，用于放客户端、浏览器上下文等不可序列化对象。
 
-## 模式差异
+## 语法与模式
 
-| 方面 | inline | async | thread | process |
-| --- | --- | --- | --- | --- |
-| runtime 数 | 1 | `workers` 个协程 | `workers` 个线程 | `workers` 个进程 |
-| Spider 实例 | 共享 1 个 | 共享 1 个 | 每线程独立 | 每进程独立 |
-| `ctx.purser` | `EmbeddedPurser` 实例 | `EmbeddedPurser` 实例 | worker 句柄（`ProcessPurser.worker` / `SyncProcessPurser.worker`） | worker 句柄（`ProcessPurser.worker` / `SyncProcessPurser.worker`） |
-| 队列 | 进程内 | 进程内 | 进程内 | 共享内存 |
-| 在途恢复 | 不适用 | 不适用 | 不适用 | owner 回收 + `INFLIGHT_TIMEOUT` 兜底 |
-| 统计 | 共享 | 共享 | 共享 | 按 `process_stats_interval` 上报，结束合并 |
-| 信号 | 共享 | 共享 | 共享 | 子进程默认不回调父进程处理器 |
+语法由基类决定（`Spider` = `async`，`SyncSpider` = `sync`），模式由 `CrawlerEngine(mode=...)` 决定，两轴正交：
+
+| 方面 | inline | thread | process |
+| --- | --- | --- | --- |
+| runtime 载体 | 单事件循环内 `workers` 个协程 | `workers` 个 OS 线程 | `workers` 个长驻子进程 |
+| Spider 实例 | 共享 1 个 | 每线程独立 | 每进程独立 |
+| 异步钩子执行 | 引擎 loop 上 `await` | worker 线程自己的 loop | 子进程 loop |
+| 阻塞钩子执行 | `asyncio.to_thread` 离开 loop | worker 线程直接执行 | 子进程主线程直接执行 |
+| `ctx.purser` | 返回的 `Purser` / `SyncPurser` | 返回的 `ThreadPurser` / `SyncThreadPurser`（同进程） | `ProcessPurser.worker` / `SyncProcessPurser.worker` 句柄 |
+| 队列 | 进程内 | 进程内 | 共享内存 |
+| 在途恢复 | 不适用 | 不适用 | owner 回收 + `INFLIGHT_TIMEOUT` 兜底 |
+| 统计 | 共享 | 共享 | 按 `process_stats_interval` 上报，结束合并 |
+| 信号 | 共享 | 共享 | 子进程默认不回调父进程处理器 |
 
 `open_spider` / `close_spider` 只在父进程调用一次；`open_session` / `close_session` 按 worker 会话调用。
 
@@ -128,8 +132,8 @@ flowchart LR
 
 ## 设计约束
 
-- **模式由类决定**：`execution_mode` 不是配置项，避免“类一种、配置另一种”。
-- **模式差异留在 purser**：`ctx.purser` 在 `inline` / `async` 是返回的实例，在 worker 是官方 `ProcessPurser.worker(...)` 或 `SyncProcessPurser.worker(...)` 句柄（由父对象类型决定），pcrawl 不做二次封装。
+- **语法由基类、模式由调用点**：`Spider.execution_mode`、`MODE` 设置与 `--purser` 都已删除，避免“类一种、配置另一种”或“调用点一种、配置另一种”。
+- **门面每格唯一**：`start_resources(*, mode)` 的返回值必须匹配 (语法, 模式) 矩阵；跨进程时 pcrawl 不做二次封装，worker 直接使用官方 `worker(...)` 句柄。
 - **资源对象归用户**：框架只托管 purser 实例与租约释放，账号、浏览器、代理客户端由 Spider 创建和关闭。
 - **队列只做存储**：重试次数、延迟、优先级调整由 runtime 决定，队列只执行 claim/ack/nack。
 - **无资源可运行**：不实现 `start_resources` 或返回 `None` 时不启动 purser，也不导入它。
@@ -141,7 +145,7 @@ flowchart LR
 | `pcrawl/engine.py` | 生命周期、模式解析、进程 supervisor、统计采样与导出 |
 | `pcrawl/runtime.py` | claim、重试、会话、回调、心跳与在途 nack |
 | `pcrawl/queue.py` | 内存队列与 `Manager` 共享内存队列（含在途表、心跳期限、按 owner 回收） |
-| `pcrawl/throttle.py` | 按域名限速协调，四种执行模式共享同一份状态 |
+| `pcrawl/throttle.py` | 按域名限速协调，三种执行模式共享同一份状态 |
 | `pcrawl/cookies.py` | 会话级 `CookieJar` |
 | `pcrawl/robots.py` | `robots.txt` 缓存与判定 |
 | `pcrawl/spider.py` | Spider 基类与上下文 |

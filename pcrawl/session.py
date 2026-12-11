@@ -5,7 +5,7 @@ import uuid
 from typing import Any
 
 from .cookies import CookieJar
-from .utils import maybe_await
+from .utils import Caller
 
 logger = logging.getLogger("pcrawl.session")
 
@@ -15,10 +15,9 @@ class WorkerSession:
 
     ``leases`` holds native purser ``Lease`` objects keyed by pool name; the
     spider acquires and stores them itself and releases them through the lease
-    itself (``await lease.release()`` / ``lease.release()``). ``user`` is
-    free-form spider state scoped to the session (browser objects, login
-    results, ...). Call ``await ctx.invalidate(outcome)`` when the session's
-    resources became unusable; the worker then finishes the current
+    itself. ``user`` is free-form spider state scoped to the session (browser
+    objects, login results, ...). Call ``ctx.invalidate(outcome)`` when the
+    session's resources became unusable; the worker then finishes the current
     task/request and opens a fresh session.
     """
 
@@ -31,19 +30,19 @@ class WorkerSession:
         self.outcome: Any = None
         self.invalidated = False
 
-    async def invalidate(self, outcome: Any = None) -> None:
+    def invalidate(self, outcome: Any = None) -> None:
         """Recycle the session once the current unit of work finishes."""
 
         self.outcome = outcome
         self.invalidated = True
 
-    async def release_all(self, *, outcome: Any = None) -> None:
+    async def release_all(self, *, caller: Caller, outcome: Any = None) -> None:
         """Release every stored lease; individual failures are logged only."""
 
         effective = outcome if outcome is not None else self.outcome
         leases, self.leases = self.leases, {}
         for name, lease in leases.items():
             try:
-                await maybe_await(lease.release(outcome=effective))
+                await caller.call(lease.release, kwargs={"outcome": effective})
             except Exception:
                 logger.exception("failed to release session lease %s", name)

@@ -1,6 +1,6 @@
 # purser 原生集成（设计决策）
 
-本文记录 pcrawl 与 purser 集成方式的最终设计：pcrawl 对 purser 的使用与 purser 单独使用完全一致，不再引入 pcrawl 自己的调度概念。当前包装层（`PurserRuntime`、`LeaseHandle`、`ManagedPool`、`RemotePool`、`ResourceManager`、`ResourceBackend`）按本设计整体移除；实施完成后，用户指南与参考文档同步改写。
+本文记录 pcrawl 与 purser 集成方式的最终设计：pcrawl 对 purser 的使用与 purser 单独使用完全一致，不再引入 pcrawl 自己的调度概念。包装层（`PurserRuntime`、`LeaseHandle`、`ManagedPool`、`RemotePool`、`ResourceManager`、`ResourceBackend`）已整体移除；0.4 起门面按 (语法, 模式) 矩阵唯一化。
 
 ## 目标与判据
 
@@ -22,33 +22,34 @@
 
 | 项 | 决策 |
 | --- | --- |
-| 构造权 | 用户在 `start_resources` 钩子中构造标准 `EmbeddedPurser`、`ProcessPurser` 或 `SyncProcessPurser`，返回给 engine；返回 `None` 表示没有资源 |
-| 启停权 | engine 校验类型与 `mode` 兼容后调用 `start()`，关闭时调用 `close()` |
-| 配置 | `Settings` 不保留任何 purser 构造字段；保留 `purser_mode`（`off` / `embedded` / `local` / `auto`）作为执行策略开关 |
-| 钩子契约 | `start_resources(self, *, mode) -> EmbeddedPurser \| ProcessPurser \| SyncProcessPurser \| None`；不再接收 `ResourceContext` |
+| 构造权 | 用户在 `start_resources` 钩子中构造与 (语法, 模式) 对应的标准门面，返回给 engine；返回 `None` 表示没有资源 |
+| 启停权 | engine 校验 (语法, 模式) 矩阵后调用 `start()`，关闭时调用 `close()` |
+| 配置 | `Settings` 不保留任何 purser 构造字段；`purser_mode` 已删除，模式只来自 `CrawlerEngine(mode=...)` 与 CLI `--mode` |
+| 钩子契约 | `start_resources(self, *, mode) -> Purser \| ThreadPurser \| ProcessPurser \| Sync* \| None`；不再接收 `ResourceContext` |
 
 ```python
 class AccountSpider(Spider):
     async def start_resources(self, *, mode):
-        ps = (
-            EmbeddedPurser()
-            if mode in ("inline", "async")
-            else ProcessPurser()
-        )
-        ps.register_adapter(AccountAdapter)
-        ps.create_pool("accounts", "account", acquire_mode="lease")
-        ps.create_pool("tokens", "token")
+        if mode == "inline":
+            ps = Purser()
+        elif mode == "thread":
+            ps = ThreadPurser()
+        else:
+            ps = ProcessPurser()
+        await ps.register_adapter(AccountAdapter)
+        await ps.create_pool("accounts", "account", acquire_mode="lease")
+        await ps.create_pool("tokens", "token")
         return ps
 ```
 
-`embedded` 不能用于 `thread` / `process`；`start_resources` 返回与 `mode` 不兼容的对象时，engine 在启动阶段报 `ConfigError`。
+门面与 (语法, 模式) 不匹配时，engine 在启动阶段报 `ConfigError`。矩阵见 [语法与执行模式](syntax-and-modes.md)。
 
 ## worker 侧访问
 
 | 项 | 决策 |
 | --- | --- |
-| 句柄注入 | runtime 按 mode 把真 purser 句柄挂到 `ctx.purser`：`inline` / `async` 使用父进程同一对象；`thread` / `process` 使用官方入口，父对象决定风格——`ProcessPurser` → `ProcessPurser.worker()`，`SyncProcessPurser` → `SyncProcessPurser.worker()`（地址走 `PURSER_LOCAL_SCHEDULER`） |
-| 访问方式 | 删除 `ctx.get_pool` / `ctx.get_lease`，业务代码直接 `ctx.purser.pool(name).acquire(...)` |
+| 句柄注入 | runtime 按 mode 把真 purser 门面挂到 `ctx.purser`：`inline` 使用返回的门面；`thread` 直接使用返回的 `ThreadPurser` / `SyncThreadPurser`（同进程）；`process` 使用官方入口，父对象决定风格——`ProcessPurser` → `ProcessPurser.worker()`，`SyncProcessPurser` → `SyncProcessPurser.worker()`（地址走 `PURSER_LOCAL_SCHEDULER`） |
+| 访问方式 | 删除 `ctx.get_pool` / `ctx.get_lease`，业务代码直接 `await ctx.purser.get_pool(name)`（阻塞门面 `ctx.purser.pool(name)`）再 `acquire(...)` |
 | 请求级资源 | 删除 `Request.resources` 声明与自动获取，业务代码自行 acquire / release |
 | 会话 | `WorkerSession` 保留为精简会话：真 `Lease` 字典、`user` 字段、`invalidate` 与 `release_all`；心跳、`lease_lost`、`lease()` 上下文管理器删除 |
 | 会话钩子 | `open_session` / `close_session` 保留，属于爬虫领域概念 |
@@ -56,7 +57,7 @@ class AccountSpider(Spider):
 ```python
 class AccountSpider(Spider):
     async def open_session(self, ctx):
-        pool = ctx.purser.pool("accounts")
+        pool = await ctx.purser.get_pool("accounts")
         session = ctx.session
         session.leases["accounts"] = await pool.acquire(
             AcquireRequest(consumer=ctx.worker_id, timeout=30.0)
@@ -74,6 +75,7 @@ class AccountSpider(Spider):
 | --- | --- |
 | `PoolExhausted`、`PoolEmpty`、`QuotaExceeded`、`NoSuitableResource` | 等待后重试打开会话 |
 | `LeaseLost`、`LeaseExpired`、`LeaseRevoked` | 立即换资源重试：当前 task/request 直接回队列，不消耗重试预算 |
+| `LeaseLimitReached` | 以 `QUOTA_EXHAUSTED` 回收会话，当前条目回队列，不消耗重试预算 |
 | 封号 | `await lease.ban(reason=...)`：BANNED 归还 + 资源退役 + 撤销同资源其他租约；配合 `await ctx.invalidate(outcome)` 触发换号 |
 | `await ctx.invalidate(outcome)` | 保留为非抛异常路径；`ctx.session.invalidate(outcome)` 为同一动作的会话级入口 |
 

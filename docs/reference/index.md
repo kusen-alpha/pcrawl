@@ -4,7 +4,7 @@
 
 | 页面 | 内容 | 稳定性 |
 | --- | --- | --- |
-| [Spider 钩子](spider.md) | 子类可覆写的方法、调用时机、模式差异 | 稳定 |
+| [Spider 钩子](spider.md) | 子类可覆写的方法、调用时机、语法与模式差异 | 稳定 |
 | [Python API](api.md) | 公开导出的类、方法与字段 | 稳定 |
 | [CLI](cli.md) | `startproject` / `genspider` / `crawl` / `list` / `settings` 的参数与输出 | 稳定 |
 | [配置项](configuration.md) | 全部字段、别名、默认值 | 稳定 |
@@ -14,18 +14,19 @@
 
 ```python
 from pcrawl import (
-    AsyncSpider,
     CloseSpider,
+    ConfigError,
     CrawlerEngine,
     Item,
     LogFormatter,
-    MultiProcessSpider,
-    MultiThreadSpider,
     Request,
     Response,
     Settings,
     Spider,
+    SpiderContext,
     SpiderLoggerAdapter,
+    SyncSpider,
+    SyncSpiderContext,
     Task,
     UsageError,
     configure_logging,
@@ -35,7 +36,7 @@ from pcrawl import (
 完整导出清单见 [Python API](api.md)。日常最小组合是：
 
 ```python
-from pcrawl import AsyncSpider, CrawlerEngine, Item
+from pcrawl import CrawlerEngine, Item, Spider
 ```
 
 ## 权威顺序

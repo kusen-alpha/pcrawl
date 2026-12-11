@@ -5,5 +5,5 @@ class ${Classname}(Spider):
     name = "${name}"
     start_urls = ("https://${domain}",)
 
-    def parse(self, response, ctx=None):
+    async def parse(self, response, ctx=None):
         return None

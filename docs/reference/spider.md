@@ -1,15 +1,44 @@
 # Spider 钩子
 
-`Spider` 子类通过类属性和钩子方法描述采集流程。所有钩子同步/异步均可，返回值按各方法约定处理。
+蜘蛛通过基类声明一种语法，所有钩子必须与之一致：
+
+| 基类 | `syntax` | 合法钩子形态 |
+| --- | --- | --- |
+| `Spider` | `async` | `async def` 或异步生成器 |
+| `SyncSpider` | `sync` | 普通 `def` 或生成器函数 |
+
+```python
+from pcrawl import Item, Spider
+
+
+class DetailSpider(Spider):
+    name = "detail"
+
+    async def parse(self, response, ctx=None):
+        yield Item(url=response.url)
+```
+
+```python
+from pcrawl import Item, SyncSpider
+
+
+class DetailSpider(SyncSpider):
+    name = "detail"
+
+    def parse(self, response, ctx=None):
+        yield Item(url=response.url)
+```
+
+执行模式（`inline` / `thread` / `process`）不是类属性，而是 `CrawlerEngine(..., mode=...)` 的参数；同一蜘蛛可以切换任意模式。
 
 ## 类属性
 
 | 属性 | 默认 | 说明 |
 | --- | --- | --- |
-| `execution_mode` | `"inline"` | 由基类决定，不要手改 |
+| `syntax` | `async` / `sync` | 由基类固定，不要手改 |
 | `name` | 类名 | 发现注册名（`pcrawl crawl <name>`）、worker id 与 logger 后缀；发现只认类级 `name` |
 | `start_urls` | `()` | 基础 `start_tasks` 使用的 URL 元组 |
-| `settings` | — | 旧接口；仍定义该属性会在构造引擎时报 `ConfigError`，请改用 `custom_settings` |
+| `settings` | — | 旧接口；定义该属性会在构造引擎时报 `ConfigError`，请改用 `custom_settings` |
 | `custom_settings` | `{}` | Scrapy 风格的 per-spider 覆盖 |
 
 `logger` 是带 `spider` 字段的 `logging.LoggerAdapter`，logger 名为 `pcrawl.spider.<name>`：
@@ -18,28 +47,21 @@
 self.logger.info("handling %s", response.url)
 ```
 
-模式基类：
-
-| 基类 | `execution_mode` |
-| --- | --- |
-| `Spider` | `inline` |
-| `AsyncSpider` | `async` |
-| `MultiThreadSpider` | `thread` |
-| `MultiProcessSpider` | `process` |
-
 ## 构造参数
 
 `Spider.__init__(**spider_args)` 把参数写入实例属性，与 Scrapy 的 spider arguments 相同；库方式启动时由 `CrawlerEngine(spider_args={...})` 传入：
 
 ```python
-class ListSpider(AsyncSpider):
+class ListSpider(Spider):
     name = "list"
 
     def __init__(self, region: str = "cn", **kwargs):
         super().__init__(**kwargs)
         self.region = region
 
-engine = CrawlerEngine(ListSpider, {"workers": 4}, spider_args={"region": "sh"})
+engine = CrawlerEngine(
+    ListSpider, {"workers": 4}, mode="thread", spider_args={"region": "sh"}
+)
 ```
 
 - 参数只作用于本次运行：覆盖类属性（例如 `start_urls`）而不修改类本身；
@@ -56,8 +78,7 @@ CLI 用 `-a NAME=VALUE` 传同样的参数（值按 `-s` 的字面量规则解�
 | `start_resources(*, mode)` | 父实例 | worker 启动前，构造并返回 purser |
 | `open_spider()` | 父实例 | 资源就绪后、`start_tasks` 前，一次 |
 | `start_tasks(ctx=None)` | 父进程 seed 上下文 | 后台流式生产 `Task` |
-| `start_requests()`（零参数） | 父实例 seed 阶段 | 一次性灌入请求队列，替代 `start_urls` 播种 |
-| `start_requests(task, ctx)` | 执行 worker | 每个 task 领取后 |
+| `start_requests(task, ctx=None)` | 执行 worker | 每个 task 领取后 |
 | `parse(response, ctx=None, **cb_kwargs)` | 执行 worker | 每个成功响应 |
 | `open_session(ctx)` | 执行 worker | 每个会话开始，租约在此获取 |
 | `session_routes(ctx)` | 执行 worker | `open_session` 成功之后、首次 claim 之前 |
@@ -67,7 +88,7 @@ CLI 用 `-a NAME=VALUE` 传同样的参数（值按 `-s` 的字面量规则解�
 | `on_request_dropped(request, failure, ctx)` | 执行 worker | 请求重试耗尽被丢弃，或回调异常导致结果被丢弃 |
 | `close_spider(reason)` | 父实例 | 全部 worker 结束后、队列与 purser 关闭前 |
 
-表中之外的旧接口已删除：`Spider.resources`、`Spider.settings` 一旦定义就会在构造引擎时报 `ConfigError`。
+零参数 `start_requests()` 种子形态已删除：所有初始工作都经 `start_tasks`。表中之外的旧接口也已删除：`Spider.resources`、`Spider.settings` 一旦定义就会在构造引擎时报 `ConfigError`。
 
 ## 生命周期
 
@@ -77,11 +98,14 @@ sequenceDiagram
     participant S as Spider
     E->>S: start_resources(*, mode)
     E->>S: open_spider()
-    Note over E,S: 启动队列与 worker
+    Note over E,S: 启动队列、purser 与 worker
+    loop seed（父进程）
+        E->>S: start_tasks(ctx)
+    end
     loop 每个 worker 会话
         E->>S: open_session(ctx)
         E->>S: session_routes(ctx)
-        E->>S: start_tasks() / start_requests(task, ctx)
+        E->>S: start_requests(task, ctx)
         E->>S: parse(response[, ctx], **cb_kwargs)
         Note over E,S: 失败路径：on_task_error → 重试；重试耗尽时 on_task_dropped / on_request_dropped
         E->>S: close_session(ctx, reason)
@@ -93,21 +117,31 @@ sequenceDiagram
 
 ### `start_resources(*, mode)`
 
-启动阶段调用一次，必须返回 `EmbeddedPurser`、`ProcessPurser`、`SyncProcessPurser` 或 `None`：
+启动阶段调用一次，返回值必须匹配当前 (语法, 模式)：
+
+| 语法 | `inline` | `thread` | `process` |
+| --- | --- | --- | --- |
+| `Spider` | `Purser` | `ThreadPurser` | `ProcessPurser` |
+| `SyncSpider` | `SyncPurser` | `SyncThreadPurser` | `SyncProcessPurser` |
 
 ```python
-from purser import EmbeddedPurser, ProcessPurser
+import purser
 
 async def start_resources(self, *, mode):
-    ps = EmbeddedPurser() if mode in ("inline", "async") else ProcessPurser()
-    ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
-    await ps.pool("account").upsert(records, import_validate="on_import")
+    if mode == "inline":
+        ps = purser.Purser()
+    elif mode == "thread":
+        ps = purser.ThreadPurser()
+    else:
+        ps = purser.ProcessPurser()
+    pool = await ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
+    await pool.upsert(records, import_validate="on_import")
     return ps
 ```
 
-- `mode` 是当前执行模式；内嵌 purser 不能服务 `thread` / `process`；
-- 引擎按 `purser_mode` 校验返回值，并在运行结束后关闭它；
-- 不实现该钩子、或返回 `None` 且 `purser_mode` 为 `auto` 时不启动任何 purser；`purser_mode` 显式为 `embedded` / `local` 却返回 `None` 会报 `ConfigError`；
+- 门面类型不符会抛 `ConfigError`（例如 `inline` 模式返回 `ThreadPurser`）；
+- 不实现该钩子或返回 `None` 时不启动任何 purser；
+- 运行结束后引擎关闭门面；
 - 不支持旧的 `Spider.resources` 类变量；
 - 在 `open_spider` 之前、worker 启动之前执行。
 
@@ -122,50 +156,40 @@ worker 启动前调用一次，所有模式都只在父实例执行。`thread` /
 产出入队 `Task`。基础实现把每个 `start_urls` 变成 `Task(payload={"url": ...})`。
 
 ```python
-def start_tasks(self):
-    for row in load_rows():
+async def start_tasks(self, ctx=None):
+    for row in await load_rows():
         yield Task(payload=row)
 ```
 
-- 只允许 `Task`；返回 `Request` / `Item` 会抛 `TypeError`；
+- 只允许 `Task`；产出 `Request` / `Item` 会抛 `TypeError`；
 - 该钩子在父进程的 seed 上下文执行，此时没有 worker 会话（`ctx.session` 为 `None`）；需要会话请使用 `start_requests(task, ctx)`；
 - 引擎在后台流式消费：产出即入队，`task_seed_high_watermark > 0` 时队列达到高水位暂停生产（`0` 关闭背压）；
 - 抛出的异常会中断运行并以 `close_reason="error"` 上抛。
 
-### `start_requests(task=None, ctx=None)`
+### `start_requests(task, ctx=None)`
 
-把 task 转成零个或多个结果。支持调用形状：
-
-- `start_requests()`：Scrapy 风格，只能 yield `Request`，由引擎预填请求队列；
-- `start_requests(task)`；
-- `start_requests(task, ctx)`。
-
-零参数形式在父实例的 seed 阶段执行一次；它产出的绑定方法回调会在被 claim 时重绑定到执行 worker。带 task 的形式在执行 worker 上运行。
-
-零参数形式即“种子钩子”：启用后 `start_urls` 与基类 `start_tasks` 不再播种，只能 yield `Request`；与自定义 `start_tasks` 同用会在构造引擎时抛 `ConfigError`。
-
-每个 task 的结果可以包含 `Request`、`Item`、`Mapping` 或 `Task`：
+把 task 转成零个或多个结果，在执行 worker 上运行。每个 task 的结果可以包含 `Request`、`Item`、`Mapping` 或 `Task`：
 
 ```python
-def start_requests(self, task, ctx):
+async def start_requests(self, task, ctx=None):
     if task.payload.get("direct"):
         yield Item(source="inline", **task.payload)
         return
     yield Request(task.payload["url"], callback=self.parse)
 ```
 
-基础实现要求 `task.payload["url"]`；自定义 payload 时覆写该方法。
+基础实现要求 `task.payload["url"]`；自定义 payload 时覆写该方法。产出的绑定方法回调会在被 claim 时重绑定到执行 worker。
 
 ### `parse(response, ctx=None, **cb_kwargs)`
 
-默认回调。可 yield `Request`、`Item`、`Mapping`、`Task`，或返回异步生成器。
+默认回调。可 yield `Request`、`Item`、`Mapping`、`Task`：
 
 ```python
-def parse(self, response, ctx=None):
+async def parse(self, response, ctx=None):
     yield Item(url=response.url, status=response.status)
 ```
 
-回调签名还支持 `callback(response, **cb_kwargs)` 与 `callback(response, ctx, **cb_kwargs)`；带 `ctx` 时会自动注入。
+回调签名支持 `callback(response, **cb_kwargs)` 与 `callback(response, ctx, **cb_kwargs)`；带 `ctx` 时会自动注入。
 
 ### `open_session(ctx)` / `close_session(ctx, reason)`
 
@@ -173,20 +197,20 @@ def parse(self, response, ctx=None):
 
 ```python
 async def open_session(self, ctx):
-    lease = await ctx.purser.pool("account").acquire(AcquireRequest(use_limit=10))
+    pool = await ctx.purser.get_pool("account")
+    lease = await pool.acquire(AcquireRequest(use_limit=10))
     ctx.session.leases["account"] = lease
     ctx.session.user["client"] = Client(lease.payload)
 
-def close_session(self, ctx, reason):
+async def close_session(self, ctx, reason):
     ctx.session.user["client"].close()
 ```
 
 - 会话租约由 Spider 自己 `acquire` 并存进 `ctx.session.leases`；`close_session` 之后框架会对仍持有的租约调用 `release`；
-- 池随时可用 `ctx.purser.pool(name)` 取到，行为与单独使用 purser 完全一致；
+- 异步门面用 `await ctx.purser.get_pool(name)`，阻塞门面用 `ctx.purser.pool(name)`；
 - purser 的 `PoolEmpty` / `PoolExhausted` / `QuotaExceeded` / `NoSuitableResource` 会让 worker 等待后重试打开会话，最多 `resource_retries` 次；
 - purser 的 `LeaseLost` / `LeaseExpired` / `LeaseRevoked` 会让 worker 回收会话并在新条目上重试；
-- 资源不可用但不想抛异常时，调用 `await ctx.invalidate(outcome)`（或 `await ctx.session.invalidate(outcome)`）：当前 task/request 收尾后回收会话；
-- 浏览器登录等长阻塞的同步工作请用 `await asyncio.to_thread(...)` 包一层，否则会阻塞 worker 事件循环；
+- 资源不可用但不想抛异常时，调用 `await ctx.invalidate(outcome)`（`SyncSpider` 中直接 `ctx.invalidate(outcome)`）：当前 task/request 收尾后回收会话；
 - `close_session` 抛异常只记日志，租约仍会释放；
 - 每个会话持有自己的 CookieJar（`ctx.session.cookies`）：下载器自动在请求上应用它，并把响应的 `Set-Cookie` 写入其中；`Response.cookies` 只是当前响应的原始 `Set-Cookie` 头元组，需要累积状态时读 `ctx.session.cookies`；
 - `close_session` 之后会话 cookie 一并丢弃，跨会话续用需要 Spider 自己持久化；
@@ -197,7 +221,7 @@ def close_session(self, ctx, reason):
 会话级路由过滤器：决定这个 worker 会话能从哪些 route 上领取 Task 和 Request。
 
 ```python
-def session_routes(self, ctx) -> set[str] | None:
+async def session_routes(self, ctx) -> set[str] | None:
     account = ctx.user["account"]
     return {account["id"]}
 ```
@@ -206,7 +230,7 @@ def session_routes(self, ctx) -> set[str] | None:
 
 - 每个 worker 会话在 `open_session` 成功之后、第一次 claim 之前调用一次，因此可以直接用 `open_session` 写进 `ctx.session.user` 的状态（账号、浏览器、代理等）计算路由。
 - 会话因空闲超时、`invalidate` 或租约丢失结束并重建时，新会话会重新调用一次，路由可以随新租到的账号变化。
-- 同步、异步实现都支持。
+- 必须与蜘蛛语法一致：`Spider` 的组件写 `async def`，`SyncSpider` 的组件写 `def`；双向交叉都会抛 `SyntaxMismatch`，该异常永远致命。
 - 只影响 worker 的 claim，不影响 seed 阶段产出初始 Task/Request。
 
 **返回值语义**
@@ -232,27 +256,30 @@ def session_routes(self, ctx) -> set[str] | None:
 **示例：按账号亲和**
 
 ```python
-class AccountSpider(MultiThreadSpider):
+class AccountSpider(Spider):
     name = "account"
 
-    def start_tasks(self):
+    async def start_tasks(self):
         for account in ACCOUNTS:
             yield Task(route=account["id"], payload={"url": "https://example.com/list"})
 
     async def open_session(self, ctx):
-        lease = await ctx.purser.pool("account").acquire()
+        pool = await ctx.purser.get_pool("account")
+        lease = await pool.acquire()
         ctx.session.leases["account"] = lease
         ctx.session.user["account"] = lease.payload
 
-    def session_routes(self, ctx):
+    async def session_routes(self, ctx):
         return {ctx.user["account"]["id"]}   # 只领取本会话所租账号的任务
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx):
         yield Request(task.payload["url"], route=task.route)  # 请求必须带上同一 route
 
-    def parse(self, response, ctx=None):
+    async def parse(self, response, ctx=None):
         yield response.follow("/next", callback=self.parse)   # follow 自动继承 route
 ```
+
+运行在 `thread` 模式：`CrawlerEngine(AccountSpider, {"workers": 2}, mode="thread")`。
 
 “一个会话 = 一个账号/浏览器”的登录类场景就靠这个钩子保证任务落到持有对应账号的会话上。路由匹配完全发生在 worker 的 claim 侧，队列本身不按 route 分桶：内存队列与共享内存队列语义一致。更多调度视角见 [队列与持久化](../guides/queues.md#routes)。
 
@@ -269,7 +296,7 @@ task 重试次数耗尽（`task.retries > max_retries`）被丢弃时调用一�
 3. 丢弃时计 `task_dropped`、`ack`，再调用 `on_task_dropped` 并发送 `TASK_DROPPED` 信号。
 
 ```python
-def on_task_dropped(self, task, exc, ctx):
+async def on_task_dropped(self, task, exc, ctx):
     self.logger.error("task %s dropped: %r", task.id, exc)
     dead_letter.append({"task": task.to_dict(), "error": repr(exc)})
 ```
@@ -286,7 +313,7 @@ def on_task_dropped(self, task, exc, ctx):
 | 回调抛异常且 `callback_exceptions_fatal=False`，本次结果被丢弃 | `request_failed` + `request_dropped` | `exception` 与触发它的 `response` |
 
 ```python
-def on_request_dropped(self, request, failure, ctx):
+async def on_request_dropped(self, request, failure, ctx):
     self.logger.warning("dropped %s: %s", request.url, failure.exception)
     dead_urls.add(request.url)
 ```
@@ -306,28 +333,30 @@ worker 全部结束后在父实例调用一次。`reason` 取值：
 
 ## 上下文对象
 
-### `SpiderContext`
+### `SpiderContext` / `SyncSpiderContext`
 
-回调、会话钩子、`start_tasks`、`on_task_error`、`on_task_dropped`、`on_request_dropped` 都会收到 `ctx`（seed 阶段除外）：
+回调、会话钩子、`start_tasks`、`on_task_error`、`on_task_dropped`、`on_request_dropped` 都会收到 `ctx`（seed 阶段同样有，只是没有会话）：
 
 | 字段/方法 | 说明 |
 | --- | --- |
 | `spider` / `settings` / `session` | 当前实例、配置、会话（seed 阶段为 `None`） |
-| `purser` | `start_resources` 返回的 purser 实例；`ctx.purser.pool(name)` 取池 |
+| `purser` | `start_resources` 返回的 purser 门面（异步或阻塞，与语法一致） |
 | `stats` / `signals` | 当前 worker 的统计与信号 |
 | `worker_id` | worker 标识 |
 | `runtime` / `downloader` | 内部运行时与下载器 |
-| `await ctx.invalidate(outcome)` | 标记会话不可用；当前条目结束后回收会话 |
+| `invalidate(outcome)` | 标记会话不可用；当前条目结束后回收会话。`SpiderContext` 上需要 `await` |
 | `ctx.user` | `session.user` 的快捷方式；无会话时访问会报 `ConfigError` |
+
+两个上下文除 `invalidate` 外字段完全一致；`SyncSpiderContext` 用的是阻塞门面，`SpiderContext` 用的是异步门面。
 
 ### `WorkerSession`
 
 | 字段/方法 | 说明 |
 | --- | --- |
 | `id` / `worker_id` | 会话与 worker 标识 |
-| `leases` | 池名 → purser 租约（`Lease` / `RemoteLease`） |
+| `leases` | 池名 → purser 租约（`Lease` / `RemoteLease` / 阻塞句柄） |
 | `user` | worker 本地可变状态 |
 | `cookies` | 会话级 `CookieJar`，由下载器自动应用与更新；会话结束即丢弃 |
-| `await release_all(*, outcome=None)` | 释放全部租约；单个失败只记日志 |
-| `await invalidate(outcome)` | 标记会话不可用；当前条目收尾后回收会话（不抛异常） |
+| `release_all(...)` | 释放全部租约；由运行时在会话收尾时调用，单个失败只记日志 |
+| `invalidate(outcome)` | 标记会话不可用；当前条目收尾后回收会话（不抛异常） |
 | `invalidated` / `outcome` | 已调用 `invalidate` 及其 outcome |

@@ -12,8 +12,6 @@ from pcrawl import (
     TASK_DROPPED,
     CrawlerEngine,
     Item,
-    MultiProcessSpider,
-    MultiThreadSpider,
     Request,
     Response,
     Settings,
@@ -161,11 +159,11 @@ def test_session_cookie_jar_replays_cookies():
             name = "cookies"
             start_urls = (server.base_url + "/set",)
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 assert response.cookies and "sid=abc" in response.cookies[0]
                 yield response.follow("/check", self.check)
 
-            def check(self, response: Response):
+            async def check(self, response: Response):
                 yield Item(ok=True)
 
         stats = CrawlerEngine(CookieSpider, _fast()).run()
@@ -180,7 +178,7 @@ def test_robots_obey_filters_disallowed_paths():
             name = "robots-obey"
             start_urls = (server.base_url + "/blocked", server.base_url + "/ok")
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(url=response.url)
 
         stats = CrawlerEngine(
@@ -200,7 +198,7 @@ def test_robots_is_off_by_default():
             name = "robots-off"
             start_urls = (server.base_url + "/blocked",)
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(url=response.url)
 
         stats = CrawlerEngine(RobotsSpider, _fast()).run()
@@ -214,7 +212,7 @@ class _RecordingExporter:
     def __init__(self) -> None:
         self.snapshots: list[dict] = []
 
-    def export(self, stats: dict) -> None:
+    async def export(self, stats: dict) -> None:
         self.snapshots.append(dict(stats))
 
 
@@ -242,23 +240,28 @@ def test_queue_ready_gauge_is_sampled():
         name = "chain"
         count = 5
 
-        def start_requests(self):
+        async def start_tasks(self):
             for index in range(self.count):
-                yield Request(f"http://example.test/{index}")
+                yield Task(payload={"index": index})
 
-        def parse(self, response):
+        async def start_requests(self, task, ctx):
+            for suffix in ("a", "b"):
+                yield Request(f"http://example.test/{task.payload['index']}/{suffix}")
+
+        async def parse(self, response):
             yield Item(url=response.url)
 
     stats = CrawlerEngine(
         ChainSpider,
         _fast(
+            workers=2,
             stats_interval=0.02,
             stats_exporters=(exporter,),
             downloader=SlowDownloader(),
         ),
     ).run()
 
-    assert stats["item_scraped"] == ChainSpider.count
+    assert stats["item_scraped"] == ChainSpider.count * 2
     assert "queue.request.ready" in exporter.snapshots[-1]
     assert max(snapshot.get("queue.request.ready", 0) for snapshot in exporter.snapshots) > 0
 
@@ -269,10 +272,10 @@ def test_stats_exporter_receives_final_snapshot():
     class ExportSpider(Spider):
         name = "export"
 
-        def start_tasks(self):
+        async def start_tasks(self):
             yield Task()
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Item(ok=True)
 
     stats = CrawlerEngine(
@@ -291,7 +294,7 @@ def test_per_domain_stats_are_recorded():
             name = "domains"
             start_urls = (server.base_url + "/a", server.base_url + "/b")
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(ok=True)
 
         stats = CrawlerEngine(DomainSpider, _fast()).run()
@@ -309,10 +312,10 @@ def test_request_drop_hook_and_signal_fire():
             name = "request-drop-hook"
             start_urls = (server.base_url + "/",)
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(unexpected=True)
 
-            def on_request_dropped(self, request, failure, ctx):
+            async def on_request_dropped(self, request, failure, ctx):
                 dropped.append(
                     (
                         request.url,
@@ -324,10 +327,10 @@ def test_request_drop_hook_and_signal_fire():
             DropSpider,
             _fast(request_max_retries=0, request_retry_http_codes=(500,)),
         )
-        engine.signals.connect(
-            REQUEST_DROPPED,
-            lambda request, failure, worker_id: events.append(request.url),
-        )
+        async def on_dropped(request, failure, worker_id):
+            events.append(request.url)
+
+        engine.signals.connect(REQUEST_DROPPED, on_dropped)
         stats = engine.run()
 
     assert stats["request_dropped"] == 1
@@ -342,20 +345,21 @@ def test_task_drop_hook_and_signal_fire():
     class BadTaskSpider(Spider):
         name = "task-drop-hook"
 
-        def start_tasks(self):
+        async def start_tasks(self):
             yield Task(payload={})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             raise RuntimeError("boom")
 
-        def on_task_dropped(self, task, exc, ctx):
+        async def on_task_dropped(self, task, exc, ctx):
             calls.append(str(exc))
 
     engine = CrawlerEngine(BadTaskSpider, _fast(task_max_retries=0))
-    engine.signals.connect(
-        TASK_DROPPED,
-        lambda task, exception, worker_id: dropped_ids.append(task.id),
-    )
+
+    async def on_dropped(task, exception, worker_id):
+        dropped_ids.append(task.id)
+
+    engine.signals.connect(TASK_DROPPED, on_dropped)
     stats = engine.run()
 
     assert stats["task_dropped"] == 1
@@ -370,10 +374,10 @@ def test_sigint_stops_the_crawl_gracefully():
             closed: str | None = None
             start_urls = tuple(server.base_url + f"/{index}" for index in range(8))
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(ok=True)
 
-            def close_spider(self, reason):
+            async def close_spider(self, reason):
                 type(self).closed = reason
 
         def interrupt() -> None:
@@ -391,35 +395,35 @@ def test_sigint_stops_the_crawl_gracefully():
     assert engine._signal_handlers == []
 
 
-class ThreadLimitSpider(MultiThreadSpider):
+class ThreadLimitSpider(Spider):
     name = "thread-global-limit"
     count = 6
 
-    def start_tasks(self):
+    async def start_tasks(self):
         base = self.settings.get("BASE_URL")
         for index in range(self.count):
             yield Task(payload={"url": f"{base}/{index}"})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx):
         yield Request(task.payload["url"], callback="parse")
 
-    def parse(self, response):
+    async def parse(self, response):
         yield Item(ok=True)
 
 
-class ProcessLimitSpider(MultiProcessSpider):
+class ProcessLimitSpider(Spider):
     name = "process-global-limit"
     count = 4
 
-    def start_tasks(self):
+    async def start_tasks(self):
         base = self.settings.get("BASE_URL")
         for index in range(self.count):
             yield Task(payload={"url": f"{base}/{index}"})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx):
         yield Request(task.payload["url"], callback="parse")
 
-    def parse(self, response):
+    async def parse(self, response):
         yield Item(ok=True)
 
 
@@ -428,6 +432,7 @@ def test_thread_workers_share_the_global_domain_limit():
         stats = CrawlerEngine(
             ThreadLimitSpider,
             _fast(workers=3, concurrent_requests_per_domain=1, BASE_URL=server.base_url),
+            mode="thread",
         ).run()
 
     assert stats["item_scraped"] == ThreadLimitSpider.count
@@ -444,18 +449,19 @@ def test_process_workers_share_the_global_domain_limit():
                 BASE_URL=server.base_url,
                 shutdown_timeout=10,
             ),
+            mode="process",
         ).run()
 
     assert stats["item_scraped"] == ProcessLimitSpider.count
 
 
-class CrashOnceSpider(MultiProcessSpider):
+class CrashOnceSpider(Spider):
     name = "crash-once"
 
-    def start_tasks(self):
+    async def start_tasks(self):
         yield Task(payload={"n": 1})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx):
         marker = self.settings.get("CRASH_MARKER")
         if marker and not os.path.exists(marker):
             with open(marker, "w", encoding="utf-8") as handle:
@@ -475,6 +481,7 @@ def test_worker_crash_is_restarted_and_inflight_task_recovers(tmp_path):
             idle_timeout=1.5,
             CRASH_MARKER=marker,
         ),
+        mode="process",
     ).run()
 
     assert os.path.exists(marker)

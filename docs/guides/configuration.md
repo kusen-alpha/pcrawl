@@ -1,6 +1,6 @@
 # 配置分层
 
-pcrawl 的配置采用 Scrapy 风格的分层合并：默认值 → 项目设置 → `custom_settings` → 调用方覆盖。执行模式不在配置里，它只由 Spider 类决定。
+pcrawl 的配置采用 Scrapy 风格的分层合并：默认值 → 项目设置 → `custom_settings` → 调用方覆盖。执行模式不在配置里：它由 `CrawlerEngine(mode=...)` 或 CLI `--mode` 决定，语法由蜘蛛基类决定。
 
 ## 合并顺序
 
@@ -67,7 +67,7 @@ default = myproject.settings
 | `SPIDER_MIDDLEWARES` | `spider_middlewares` |
 | `SPIDER_MODULES` | `spider_modules` |
 | `ITEM_PIPELINES` | `item_pipelines` |
-| `PURSER_MODE` | `purser_mode` |
+| `RESOURCE_RETRIES` | `resource_retries` |
 | `QUEUE_ORDER` / `INFLIGHT_TIMEOUT` | 同名语义 |
 | `ROBOTSTXT_OBEY` / `ROBOTSTXT_CACHE_TTL` | `robotstxt_obey` / `robotstxt_cache_ttl` |
 | `STATS_INTERVAL` / `STATS_EXPORTERS` | `stats_interval` / `stats_exporters` |
@@ -112,7 +112,7 @@ assert settings.get("myplugin_batch") == 100
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `name` | `pcrawl` | worker id 前缀 |
-| `workers` | `1` | 各模式的 runtime 数：async 协程、thread 线程、process 进程 |
+| `workers` | `1` | 各模式的 runtime 数：inline 协程、thread 线程、process 进程 |
 | `idle_timeout` | `2.0` | 已开会话中持续无可领取条目时，等待多久退出会话 |
 | `keep_alive` | `False` | worker 在队列空时是否继续等待新任务 |
 | `queue_order` | `fifo` | `fifo` / `priority` |
@@ -120,6 +120,8 @@ assert settings.get("myplugin_batch") == 100
 | `inflight_timeout` | `300.0` | process 模式已领取条目的在途截止时间；心跳续期，过期未 ack 则重新入队 |
 | `task_max_retries` | `3` | task 默认最大重试次数 |
 | `task_retry_delay` | `1.0` | task 重试延迟 |
+| `task_dedup_ttl` | `0.0` | Task 指纹保留秒数；`0` 关闭 Task 去重 |
+| `task_dedup_capacity` | `1_000_000` | Task 指纹表条目上限；超限先清过期、再按插入顺序淘汰；`0` 不限制 |
 | `request_max_retries` | `2` | request 默认最大重试次数 |
 | `request_retry_delay` | `1.0` | request 基础重试延迟 |
 | `request_retry_http_codes` | `(429, 500, 502, 503, 504)` | 触发重试的 HTTP 状态码 |
@@ -138,7 +140,6 @@ assert settings.get("myplugin_batch") == 100
 | `spider_middlewares` | `()` | Spider 中间件声明 |
 | `spider_modules` | `()` | 扫描 spider 类的模块；只认项目 Settings，不读 `Spider.custom_settings` |
 | `item_pipelines` | `()` | Item Pipeline 声明 |
-| `purser_mode` | `auto` | `auto` / `off` / `embedded` / `local`，校验 `start_resources` 返回值 |
 | `resource_retries` | `3` | 单个 worker 连续打开会话失败（无资源 / 租约丢失）的重试上限 |
 | `mp_start_method` | `spawn` | multiprocessing 启动方式 |
 | `newspider_module` | `None` | `pcrawl genspider` 的目标包 |
@@ -177,14 +178,28 @@ custom_settings = Settings(queue_backend="redis", redis_url="redis://localhost:6
 custom_settings = Settings(workers=4, inflight_timeout=600.0)
 ```
 
+## 已移除（0.4.0）
+
+| 已移除的键 | 报错提示 / 迁移方式 |
+| --- | --- |
+| `MODE` / `PCRAWL_MODE` | 执行模式上移为 `CrawlerEngine(mode=...)` 或 CLI `--mode`；删除该键 |
+| `PURSER_MODE` / `purser_mode` | 门面由 `start_resources(*, mode)` 返回，引擎按 (语法, 模式) 校验；删除该键 |
+
+```python
+# 迁移前
+engine = CrawlerEngine(MySpider, settings={"PURSER_MODE": "local"})
+
+# 迁移后：模式与门面都由调用点与 start_resources 决定
+engine = CrawlerEngine(MySpider, mode="process")
+```
+
 ## 并发参数的含义
 
 `workers` 在所有模式中都表示“并发 runtime 数”，每个 runtime 是一个独立的采集循环：
 
 | 模式 | 实际使用的字段 |
 | --- | --- |
-| `inline` | 无；固定 1 个 runtime |
-| `async` | `workers`（单事件循环内的协程数） |
+| `inline` | `workers`（单事件循环内的 runtime 协程数，`1` 即串行） |
 | `thread` | `workers`（每个线程 1 个 runtime） |
 | `process` | `workers`（每个进程 1 个 runtime） |
 
@@ -194,13 +209,12 @@ custom_settings = Settings(workers=4, inflight_timeout=600.0)
 
 `CrawlerEngine` 启动前调用 `settings.validate()`，以下情况直接报 `ConfigError`：
 
-- `queue_order`、`purser_mode` 不在允许值内；
+- `queue_order` 不在允许值内；
 - `workers` / 重试次数 / 去重 TTL 与容量为负，或 `inflight_timeout <= 0`；
 - `request_retry_max_delay < request_retry_delay`；
 - `robotstxt_cache_ttl < 0`、`process_stats_interval <= 0`；
 - `log_level` 不是合法级别，或 `stats_interval < 0`；
-- 在设置里写了 `MODE` / `PCRAWL_MODE`，或写了上文“已移除（0.3.0）”中的键；
-- `thread` / `process` 显式使用 `purser_mode="embedded"`。
+- 在设置里写了 `MODE` / `PCRAWL_MODE`，或写了上文“已移除（0.4.0）”“已移除（0.3.0）”中的键。
 
 ## 环境变量
 

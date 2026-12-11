@@ -64,7 +64,7 @@ class MyspiderSpider(Spider):
     name = "myspider"
     start_urls = ("https://example.com",)
 
-    def parse(self, response, ctx=None):
+    async def parse(self, response, ctx=None):
         return None
 ```
 
@@ -78,8 +78,8 @@ class MyspiderSpider(Spider):
 | --- | --- |
 | `NAME` | 位置参数，`SPIDER_MODULES` 中注册的 spider 名 |
 | `-a NAME=VALUE` | 向 Spider 构造传参，可重复；写入实例属性，规则与 `-s` 相同 |
+| `--mode {inline,thread,process}` | 执行模式（默认 `inline`）；语法由蜘蛛基类决定 |
 | `--workers N` | 各模式的 runtime 数（协程/线程/进程） |
-| `--purser {auto,off,embedded,local}` | `purser_mode` 校验策略 |
 | `--keep-alive` | worker 队列空时保持常驻 |
 | `-O PATH` / `--output PATH` | 导出抓取结果到文件（覆盖写，等价 `FEED_OUTPUT=...` + `FEED_APPEND=False`） |
 | `-o PATH` / `--output-append PATH` | 追加到导出文件（`FEED_OUTPUT=...` + `FEED_APPEND=True`） |
@@ -106,8 +106,8 @@ CLI 参数与 `-s` 位于最高层：
 ```bash
 pcrawl crawl my-spider \
   --settings-module myproject.settings \
+  --mode thread \
   --workers 8 \
-  --purser local \
   -s DOWNLOAD_TIMEOUT=20 \
   -s USER_AGENT='mybot/1.0' \
   -s INFLIGHT_TIMEOUT=600 \
@@ -215,10 +215,10 @@ pcrawl genspider example example.com
 pcrawl list
 pcrawl crawl example --json
 
-# 多进程单机扩展：队列由 MultiProcessSpider 决定，走共享内存
+# 多进程单机扩展：--mode process 使用共享内存队列
 pcrawl crawl store-spider \
-  --workers 8 \
-  --purser local
+  --mode process \
+  --workers 8
 
 # 常驻 worker，等待外部投递任务
 pcrawl crawl worker-spider --keep-alive
@@ -252,7 +252,7 @@ execute(["pcrawl", "crawl", "example", "-a", "region=sh", "--json"])
 
 `argv` 与 `sys.argv` 同形（含程序名）；省略时读取 `sys.argv`。命令结束时抛出带退出码的 `SystemExit`，与 `pcrawl` 命令一致。
 
-Windows 下如果这次运行会创建子进程（`process` 模式，或 purser 的 `local` 调度器等 `spawn` 场景），必须把 `execute(...)` 放进 `if __name__ == "__main__":` 保护。`spawn` 会重新导入主脚本，没有保护时子进程会在导入阶段重跑整个 CLI，表现为调度器等待超时：
+Windows 下如果这次运行会创建子进程（`process` 模式，或 `process` 模式的 purser 门面等 `spawn` 场景），必须把 `execute(...)` 放进 `if __name__ == "__main__":` 保护。`spawn` 会重新导入主脚本，没有保护时子进程会在导入阶段重跑整个 CLI，表现为调度器等待超时：
 
 ```python
 from pcrawl.cmdline import execute

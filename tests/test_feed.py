@@ -61,11 +61,11 @@ def test_engine_writes_jsonl_feed(tmp_path):
     class FeedSpider(Spider):
         name = "feed"
 
-        def start_tasks(self):
+        async def start_tasks(self):
             for index in range(3):
                 yield Task(payload={"index": index})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Item(index=task.payload["index"])
 
     output = tmp_path / "items.jsonl"
@@ -91,10 +91,10 @@ def test_engine_feed_csv_from_cli_style_settings(tmp_path):
     class FeedSpider(Spider):
         name = "feed-csv"
 
-        def start_tasks(self):
+        async def start_tasks(self):
             yield Task(payload={})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Item(name="alpha", value=1)
 
     output = tmp_path / "items.csv"

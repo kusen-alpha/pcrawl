@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from types import ModuleType
 
 from .settings import Settings
-from .spider import Spider
+from .spider import Spider, SpiderClass, SyncSpider
 
 
 class SpiderLoader:
@@ -27,11 +27,11 @@ class SpiderLoader:
 
     def __init__(self, settings: Settings) -> None:
         self.spider_modules: list[str] = settings.getlist("SPIDER_MODULES")
-        self._spiders: dict[str, type[Spider]] = {}
+        self._spiders: dict[str, SpiderClass] = {}
         self._found: dict[str, list[tuple[str, str]]] = defaultdict(list)
         self._load_all_spiders()
 
-    def load(self, spider_name: str) -> type[Spider]:
+    def load(self, spider_name: str) -> SpiderClass:
         try:
             return self._spiders[spider_name]
         except KeyError:
@@ -70,11 +70,11 @@ class SpiderLoader:
         )
 
 
-def _iter_spider_classes(module: ModuleType) -> Iterator[type[Spider]]:
+def _iter_spider_classes(module: ModuleType) -> Iterator[SpiderClass]:
     for obj in vars(module).values():
         if (
             inspect.isclass(obj)
-            and issubclass(obj, Spider)
+            and issubclass(obj, (Spider, SyncSpider))
             and obj.__module__ == module.__name__
             and getattr(obj, "name", None)
         ):

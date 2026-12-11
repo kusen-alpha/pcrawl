@@ -4,7 +4,7 @@ pcrawl 只托管 purser 实例，不内置任何资源类型。账号、代理�
 
 pcrawl 只做三件事：
 
-1. 把执行模式告诉 `start_resources`，由你构造合适的内嵌或本地 purser；
+1. 把执行模式告诉 `start_resources`，由你构造与 (语法, 模式) 对应的 purser 门面；
 2. 在 worker 会话建立与结束时调用 `open_session` / `close_session`，并保证会话结束时归还 `ctx.session.leases` 中登记的全部租约；
 3. 识别 purser 的“无资源”“租约丢失”“用量到顶”三类异常，驱动会话重试与重建。
 
@@ -12,36 +12,38 @@ pcrawl 只做三件事：
 
 不实现 `start_resources`、或让它返回 `None` 时：
 
-- 不启动 `EmbeddedPurser` / `ProcessPurser` / `SyncProcessPurser`；
+- 不启动任何 purser 门面；
 - 不导入 purser；
-- 四种执行模式都按普通 HTTP 采集运行。
+- 三种执行模式都按普通 HTTP 采集运行。
 
 不要在 Spider 上再写 `resources = {...}`：该写法已删除，引擎会直接报 `ConfigError`。
 
 ## 声明资源
 
 ```python
-from purser import AcquireRequest, EmbeddedPurser, ProcessPurser
+from purser import AcquireRequest, ProcessPurser, Purser, ThreadPurser
 
-from pcrawl import AsyncSpider, Item, Settings, Task
+from pcrawl import Item, Spider, Settings, Task
 
 
-class AccountSpider(AsyncSpider):
+class AccountSpider(Spider):
     custom_settings = Settings(workers=2, resource_retries=5)
 
     async def start_resources(self, *, mode):
-        if mode in ("inline", "async"):
-            ps = EmbeddedPurser()
+        if mode == "inline":
+            ps = Purser()
+        elif mode == "thread":
+            ps = ThreadPurser()
         else:
             ps = ProcessPurser()
-        ps.create_pool(
+        pool = await ps.create_pool(
             "account",
             "account",
             acquire_mode="lease",
             max_slots=1,
             wait_timeout=30,
         )
-        await ps.pool("account").upsert(
+        await pool.upsert(
             [
                 {"id": "a1", "username": "u1"},
                 {"id": "a2", "username": "u2"},
@@ -50,14 +52,13 @@ class AccountSpider(AsyncSpider):
         )
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(10):
             yield Task(payload={"query": f"item-{index}"})
 
     async def open_session(self, ctx):
-        lease = await ctx.purser.pool("account").acquire(
-            AcquireRequest(use_limit=10, timeout=30)
-        )
+        pool = await ctx.purser.get_pool("account")
+        lease = await pool.acquire(AcquireRequest(use_limit=10, timeout=30))
         ctx.session.leases["account"] = lease
         ctx.session.user["account"] = lease.payload
 
@@ -70,14 +71,14 @@ class AccountSpider(AsyncSpider):
 
 规则只有三条：
 
-- `start_resources(self, *, mode)` 必须返回 `EmbeddedPurser`、`ProcessPurser`、`SyncProcessPurser` 或 `None`；
-- `mode` 是 `inline` / `async` / `thread` / `process`，`EmbeddedPurser` 不能跨线程或进程共享；
-- `create_pool()`、`pool()`、`acquire()`、`release()`、`upsert()` 全部直接调用 purser，pcrawl 不提供同名的转发方法。
+- `start_resources(self, *, mode)` 必须返回与当前 (语法, 模式) 对应的门面，或 `None`；
+- `mode` 是 `inline` / `thread` / `process`；
+- `create_pool()`、`get_pool()`、`acquire()`、`release()`、`upsert()` 全部直接调用 purser，pcrawl 不提供同名的转发方法。
 
-`create_pool()` 的参数就是 `EmbeddedPurser.create_pool()` / `ProcessPurser.create_pool()` 的参数：`name`、`kind` 以及任意池配置覆盖项（`config=`、`profile=`、`acquire_mode=`、`max_slots=` 等）。返回值就是原始池对象：
+`create_pool()` 的参数就是门面自己的 `create_pool()` 参数：`name`、`kind` 以及任意池配置覆盖项（`config=`、`profile=`、`acquire_mode=`、`max_slots=` 等）。返回值就是原始池对象：
 
 ```python
-proxy = ps.create_pool(
+proxy = await ps.create_pool(
     "proxy",
     "proxy",
     acquire_mode="stateless",
@@ -90,30 +91,30 @@ await proxy.upsert(records, import_validate="on_import")
 
 `acquire_mode` 与单独使用 purser 时含义相同。需要独占的会话资源（账号、设备、浏览器）通常用 `"lease"`；只做限流或权重分配的共享资源可以用默认的 `"stateless"`。pcrawl 不替你改写这个选择。
 
-## purser_mode 与校验
+## 门面矩阵 {#facade-matrix}
 
-| `purser_mode` | 行为 |
-| --- | --- |
-| `auto`（默认） | 只做兼容性校验：返回值类型与执行模式匹配即可 |
-| `off` | 禁止 `start_resources` 返回 purser；返回即报 `ConfigError` |
-| `embedded` | 要求返回 `EmbeddedPurser`，且执行模式为 `inline` / `async` |
-| `local` | 要求返回 `ProcessPurser` 或 `SyncProcessPurser` |
+每个 (语法, 模式) 组合只接受一个门面家族，不匹配会在 `CrawlerEngine` 构造阶段报 `ConfigError`：
 
-`thread` / `process` 模式加 `purser_mode="embedded"` 会在 `CrawlerEngine` 构造阶段直接报错。普通项目保持 `auto` 即可。
+| 语法 | `inline` | `thread` | `process` |
+| --- | --- | --- | --- |
+| `Spider` | `Purser` | `ThreadPurser` | `ProcessPurser` |
+| `SyncSpider` | `SyncPurser` | `SyncThreadPurser` | `SyncProcessPurser` |
+
+`SyncPurser` 自身带有事件循环线程，因此 `inline` 模式下的阻塞蜘蛛也可以使用它。池访问随门面范式：异步门面 `await purser.get_pool(name)`，阻塞门面 `purser.pool(name)`。
 
 ## 会话钩子
 
-`open_session`、`close_session`、`session_routes` 全部接收 `SpiderContext`：
+`open_session`、`close_session`、`session_routes` 全部接收当前语法的上下文（`SpiderContext` 或 `SyncSpiderContext`）：
 
 ```python
 async def open_session(self, ctx):          # 获取资源、建立浏览器/登录态
 async def close_session(self, ctx, reason): # 收尾；reason 说明为何结束会话
-def session_routes(self, ctx):              # 可选：限制该会话能领取的路由
+async def session_routes(self, ctx):        # 可选：限制该会话能领取的路由
 ```
 
 - `ctx.session` 是当前 `WorkerSession`；`leases` 字典按池名存放租约，`user` 存放任意会话状态（浏览器对象、登录结果等）；
-- `ctx.purser` 就是 `start_resources` 返回的那个 purser 实例；`ctx.purser.pool(name)` 取池（即 `get_pool(name)` 的别名写法）；
-- `await ctx.invalidate(outcome)` 标记当前会话不可再用；当前 task / request 收尾后 worker 会关闭会话并按 `close_session` 流程回收租约，再开新会话；
+- `ctx.purser` 就是 `start_resources` 返回的那个门面；异步门面用 `await ctx.purser.get_pool(name)`，阻塞门面用 `ctx.purser.pool(name)`；
+- `await ctx.invalidate(outcome)` 标记当前会话不可再用（同步上下文直接调用）；当前 task / request 收尾后 worker 会关闭会话并按 `close_session` 流程回收租约，再开新会话；
 - `ctx.worker_id` 可用于租约的 `consumer` 字段。
 
 会话结束时框架调用 `close_session`，随后对 `ctx.session.leases` 中仍持有的租约逐一 `release(outcome=…)`。手动提前归还直接用租约本身：异步钩子写 `await lease.release(outcome=...)`，同步钩子写 `lease.release(outcome=...)`。`release()` 幂等，重复调用或已经因异常回收都不会报错。
@@ -165,7 +166,7 @@ async def start_requests(self, task, ctx):
 `await lease.mark_used(n=1)` 在租约上累计用量并返回新值；内嵌模式下它是纯本地计数、不产生 IO，远程模式下经调度进程转发。`use_limit=N` 表示最多成功使用 N 次，第 N+1 次调用抛 `LeaseLimitReached` 且 `used` 不变，引擎会自动以 `QUOTA_EXHAUSTED` 回收会话，当前条目重新排队且不消耗重试预算：
 
 ```python
-async def parse(self, response, ctx):
+async def parse(self, response, ctx=None):
     lease = ctx.session.leases["account"]
     ...                    # 本次请求消耗了一次账号额度
     await lease.mark_used()  # 超出 use_limit 时抛 LeaseLimitReached，无需自己 try/except
@@ -187,7 +188,7 @@ from typing import Annotated
 from purser.adapters.base import ResourceAdapter
 from purser.core.resource import PayloadField, Resource
 
-from pcrawl import AsyncSpider
+from pcrawl import Spider
 
 
 @dataclass
@@ -200,27 +201,33 @@ class DeviceAdapter(ResourceAdapter):
     resource_class = DeviceResource
 
 
-class DeviceSpider(AsyncSpider):
+class DeviceSpider(Spider):
     async def start_resources(self, *, mode):
-        ps = EmbeddedPurser() if mode in ("inline", "async") else ProcessPurser()
-        ps.register_adapter(DeviceAdapter())
-        ps.create_pool("device", "device", acquire_mode="lease", max_slots=1)
-        await ps.pool("device").upsert(
+        if mode == "inline":
+            ps = Purser()
+        elif mode == "thread":
+            ps = ThreadPurser()
+        else:
+            ps = ProcessPurser()
+        await ps.register_adapter(DeviceAdapter())
+        pool = await ps.create_pool("device", "device", acquire_mode="lease", max_slots=1)
+        await pool.upsert(
             [DeviceResource(id="d1", serial="SN-1")],
             import_validate="on_import",
         )
         return ps
 
     async def open_session(self, ctx):
-        lease = await ctx.purser.pool("device").acquire()
+        pool = await ctx.purser.get_pool("device")
+        lease = await pool.acquire()
         assert type(lease.resource).__name__ == "DeviceResource"
         ctx.session.leases["device"] = lease
         ctx.session.user["serial"] = lease.payload["serial"]
 ```
 
-`lease.resource` 在四种模式下都会恢复为 adapter 声明的资源类：
+`lease.resource` 在三种模式下都会恢复为 adapter 声明的资源类：
 
-- `inline` / `async`：直接复用原对象；
+- `inline`：直接复用原对象；
 - `thread` / `process`：引擎把 `kind → module:qualname` 传给 worker，由对应的 `worker(...)` 入口注册资源类后按需重建。
 
 因此跨线程/进程时资源类必须可从模块路径导入；不要使用局部类、闭包或不可导入的实例。adapter 带构造参数时，与单独使用 `ProcessPurser` 一样改用 `purser.AdapterSpec.of(AdapterClass, **kwargs)`。
@@ -229,13 +236,13 @@ class DeviceSpider(AsyncSpider):
 
 | 模式 | `ctx.purser` 是什么 | 池的用法 |
 | --- | --- | --- |
-| `inline` / `async` | `start_resources` 返回的 `EmbeddedPurser` | 原生 `ResourcePool` |
-| `thread` | worker 线程内的 `ProcessPurser.worker(address)`（或 `SyncProcessPurser.worker`）句柄 | `RemotePool`（或 `SyncRemotePool`），与父对象风格一致 |
-| `process` | worker 进程内的 `ProcessPurser.worker(address)`（或 `SyncProcessPurser.worker`）句柄 | `RemotePool`（或 `SyncRemotePool`），与父对象风格一致 |
+| `inline` | `start_resources` 返回的 `Purser` / `SyncPurser` | 原生池对象 |
+| `thread` | `start_resources` 返回的 `ThreadPurser` / `SyncThreadPurser`（同进程，直接交给每个 worker） | 原生池对象，调用可跨线程 |
+| `process` | worker 进程内的 `ProcessPurser.worker(address)`（或 `SyncProcessPurser.worker`）句柄 | `RemotePool` / `SyncRemotePool`，与父对象风格一致 |
 
-父进程中的 `ProcessPurser` / `SyncProcessPurser` 负责持有调度进程；引擎把调度地址和池清单（`name → kind`）序列化进 worker，worker 用与父对象同风格的官方 `worker(...)` 入口连接并调用 `ensure_pool(name, kind)` 跟踪父进程已创建的池。关闭时引擎先清理 worker 句柄，再关闭父进程的 purser。
+父进程中的 `ProcessPurser` / `SyncProcessPurser` 负责持有调度进程；引擎把调度地址和池清单（`name → kind`）序列化进 worker，worker 用与父对象同风格的官方 `worker(...)` 入口连接并调用 `ensure_pool(name, kind)` 跟踪父进程已创建的池。关闭时引擎先清理 worker 句柄，再关闭父进程的 purser。`ThreadPurser` 与爬虫同进程，门面直接交给 worker，不需要 handoff。
 
-`RemotePool` 的方法与 `ResourcePool` 同名同形，全部为 `async`；`SyncRemotePool` 为同步方法。`acquire()` 返回的租约对象字段与内嵌模式一致（`rid`、`payload`、`resource`、`used`、`outcome`）。租约语法跟随钩子范式：异步钩子拿到的是可 `await` 的租约（内嵌 `Lease` 或 `RemotePool` 的 `RemoteLease`），同步钩子拿到的是阻塞租约（`SyncRemoteLease`），因此 `await lease.release()` / `lease.release()` 在各自的钩子里都只有一种写法；`await ctx.session.release_all()` 由框架内部适配两种形态。
+`RemotePool` 的方法与内嵌池同名同形，全部为 `async`；`SyncRemotePool` 为同步方法。`acquire()` 返回的租约对象字段与内嵌模式一致（`rid`、`payload`、`resource`、`used`、`outcome`）。租约语法跟随钩子范式：异步钩子拿到的是可 `await` 的租约（`Lease` 或 `RemoteLease`），同步钩子拿到的是阻塞租约（`SyncLease` / `SyncRemoteLease`），因此 `await lease.release()` / `lease.release()` 在各自的钩子里都只有一种写法；`ctx.session.release_all()` 由框架内部适配两种形态。
 
 线程模式复用同一进程内的 worker 句柄；purser 客户端按线程持有连接，因此多 worker 并发 acquire 不会被串行化。
 
@@ -243,11 +250,11 @@ class DeviceSpider(AsyncSpider):
 
 | 阶段 | 框架动作 |
 | --- | --- |
-| 启动 | 调用 `start_resources(*, mode)`，按 `purser_mode` 校验，必要时 `await purser.start()` |
+| 启动 | 调用 `start_resources(*, mode)`，按 (语法, 模式) 校验门面，必要时等待启动 |
 | worker 会话开始 | 构造 `WorkerSession`，调用 `open_session(ctx)` |
 | 采集 | worker 直接使用 `ctx.purser` 与 `ctx.session.leases` |
-| 会话重建 | `await ctx.invalidate(...)`、租约丢失或打开会话失败触发 |
+| 会话重建 | `invalidate(...)`、租约丢失或打开会话失败触发 |
 | 会话结束 | 调用 `close_session(ctx, reason)`，随后归还全部会话租约并丢弃会话 cookie |
 | 关闭 | 清理 worker 句柄，关闭父进程 purser |
 
-`start_resources` 中可以直接 `await` 异步数据源：purser 的 `upsert()` 会自动启动内嵌实例；`ProcessPurser` 的客户端调用也会在首次使用时启动本地调度进程。
+`start_resources` 中可以直接 `await` 异步数据源：purser 的 `upsert()` 会自动启动内嵌实例；`ThreadPurser` / `ProcessPurser` 的客户端调用也会在首次使用时启动本地调度。

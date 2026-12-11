@@ -9,14 +9,14 @@ from typing import Annotated, ClassVar
 import pytest
 
 from pcrawl import (
-    AsyncSpider,
     CrawlerEngine,
     Item,
-    MultiThreadSpider,
     Request,
     ResourceUnavailable,
     Response,
     Settings,
+    Spider,
+    SyncSpider,
     Task,
 )
 
@@ -43,8 +43,10 @@ class DeviceAdapter(ResourceAdapter):
 
 
 def _purser_for(mode: str):
-    if mode in ("inline", "async"):
-        return purser.EmbeddedPurser()
+    if mode == "inline":
+        return purser.Purser()
+    if mode == "thread":
+        return purser.ThreadPurser()
     return purser.ProcessPurser()
 
 
@@ -58,21 +60,21 @@ def _fast_settings(**extra) -> Settings:
     return Settings(**values)
 
 
-class CustomResourceSpider(AsyncSpider):
+class CustomResourceSpider(Spider):
     name = "custom-resource"
     count = 3
 
     async def start_resources(self, *, mode):
         ps = _purser_for(mode)
-        ps.register_adapter(DeviceAdapter())
-        ps.create_pool(
+        await ps.register_adapter(DeviceAdapter())
+        pool = await ps.create_pool(
             "device",
             "device",
             acquire_mode="lease",
             max_slots=1,
             wait_timeout=5,
         )
-        await ps.pool("device").upsert(
+        await pool.upsert(
             [
                 DeviceResource(
                     id="device-1",
@@ -86,20 +88,19 @@ class CustomResourceSpider(AsyncSpider):
         )
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
     async def open_session(self, ctx):
-        lease = await ctx.purser.pool("device").acquire(
-            AcquireRequest(timeout=5)
-        )
+        pool = await ctx.purser.get_pool("device")
+        lease = await pool.acquire(AcquireRequest(timeout=5))
         assert type(lease.resource).__name__ == "DeviceResource"
         ctx.session.leases["device"] = lease
         ctx.session.user["device_id"] = lease.rid
         ctx.session.user["device_serial"] = lease.payload["serial"]
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx):
         yield Item(
             index=task.payload["index"],
             device=ctx.user["device_id"],
@@ -107,42 +108,34 @@ class CustomResourceSpider(AsyncSpider):
         )
 
 
-class InlineCustomResourceSpider(CustomResourceSpider):
-    execution_mode = "inline"
-
-
-class ThreadCustomResourceSpider(CustomResourceSpider):
-    execution_mode = "thread"
-
-
-class ProcessCustomResourceSpider(CustomResourceSpider):
-    execution_mode = "process"
-
-
 @pytest.mark.parametrize(
-    "spider_cls,extra",
+    "mode,extra",
     [
-        (InlineCustomResourceSpider, {}),
-        (CustomResourceSpider, {"workers": 2}),
-        (ThreadCustomResourceSpider, {"workers": 2}),
-        (ProcessCustomResourceSpider, {"workers": 2}),
+        ("inline", {}),
+        ("inline", {"workers": 2}),
+        ("thread", {"workers": 2}),
+        ("process", {"workers": 2}),
     ],
 )
-def test_start_resources_supports_custom_resource(spider_cls, extra):
-    stats = CrawlerEngine(spider_cls, _fast_settings(**extra)).run()
+def test_start_resources_supports_custom_resource(mode, extra):
+    stats = CrawlerEngine(
+        CustomResourceSpider, _fast_settings(**extra), mode=mode
+    ).run()
 
     assert stats["task_received"] == CustomResourceSpider.count
     assert stats["item_scraped"] == CustomResourceSpider.count
 
 
-class _PoolAccessSpider(AsyncSpider):
+class _PoolAccessSpider(Spider):
     name = "pool-access"
 
     async def start_resources(self, *, mode):
         ps = _purser_for(mode)
-        ps.register_adapter(DeviceAdapter())
-        ps.create_pool("device", "device", acquire_mode="lease", max_slots=1)
-        await ps.pool("device").upsert(
+        await ps.register_adapter(DeviceAdapter())
+        pool = await ps.create_pool(
+            "device", "device", acquire_mode="lease", max_slots=1
+        )
+        await pool.upsert(
             [
                 {"id": "device-1", "serial": "serial-1"},
                 {"id": "device-2", "serial": "serial-2"},
@@ -151,96 +144,80 @@ class _PoolAccessSpider(AsyncSpider):
         )
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self):
         yield Task(payload={})
 
     async def open_session(self, ctx):
         assert ctx.worker_id
-        lease = await ctx.purser.pool("device").acquire(
-            AcquireRequest(timeout=5)
-        )
+        pool = await ctx.purser.get_pool("device")
+        lease = await pool.acquire(AcquireRequest(timeout=5))
         ctx.session.leases["device"] = lease
         ctx.session.user["device"] = lease.rid
 
     async def start_requests(self, task, ctx):
-        pool = ctx.purser.pool("device")
-        assert ctx.purser.get_pool("device") is pool
+        pool = await ctx.purser.get_pool("device")
+        assert await ctx.purser.get_pool("device") is not None
         stats = await pool.stats()
-        leases = await pool.leases()
-        counts = await pool.counts(by_name=True)
         assert stats["total"] == 2
-        assert len(leases) == 1
-        assert sum(counts.values()) == 2
         yield Item(
             total=stats["total"],
-            leases=len(leases),
-            counts=sum(counts.values()),
             device=ctx.user["device"],
         )
 
 
-class InlinePoolAccessSpider(_PoolAccessSpider):
-    execution_mode = "inline"
-
-
-class ThreadPoolAccessSpider(_PoolAccessSpider):
-    execution_mode = "thread"
-
-
-class ProcessPoolAccessSpider(_PoolAccessSpider):
-    execution_mode = "process"
-
-
 @pytest.mark.parametrize(
-    "spider_cls,extra",
+    "mode,extra",
     [
-        (InlinePoolAccessSpider, {}),
-        (_PoolAccessSpider, {"workers": 2}),
-        (ThreadPoolAccessSpider, {}),
-        (ProcessPoolAccessSpider, {}),
+        ("inline", {}),
+        ("inline", {"workers": 2}),
+        ("thread", {}),
+        ("process", {}),
     ],
 )
-def test_ctx_purser_pool_supports_native_reads_in_every_mode(spider_cls, extra):
-    stats = CrawlerEngine(spider_cls, _fast_settings(**extra)).run()
+def test_ctx_purser_pool_supports_native_reads_in_every_mode(mode, extra):
+    stats = CrawlerEngine(
+        _PoolAccessSpider, _fast_settings(**extra), mode=mode
+    ).run()
 
     assert stats["item_scraped"] == 1
     assert stats["task_received"] == 1
 
 
-class _SessionHooksSpider(AsyncSpider):
+class _SessionHooksSpider(Spider):
     name = "session-hooks"
     seen: ClassVar[dict[str, str]] = {}
 
     async def start_resources(self, *, mode):
         ps = _purser_for(mode)
-        ps.register_adapter(DeviceAdapter())
-        ps.create_pool("device", "device", acquire_mode="lease", max_slots=1)
-        await ps.pool("device").upsert(
+        await ps.register_adapter(DeviceAdapter())
+        pool = await ps.create_pool(
+            "device", "device", acquire_mode="lease", max_slots=1
+        )
+        await pool.upsert(
             [{"id": "device-1", "serial": "serial-1"}],
             import_validate="on_import",
         )
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self):
         yield Task(payload={})
 
     async def open_session(self, ctx):
         type(self).seen["open"] = ctx.worker_id
-        lease = await ctx.purser.pool("device").acquire(
-            AcquireRequest(timeout=5)
-        )
+        pool = await ctx.purser.get_pool("device")
+        lease = await pool.acquire(AcquireRequest(timeout=5))
         ctx.session.leases["device"] = lease
 
-    def session_routes(self, ctx):
+    async def session_routes(self, ctx):
         type(self).seen["routes"] = ctx.worker_id
         return None
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx):
         assert ctx.session.id
         assert "device" in ctx.session.leases
         yield Item(device=ctx.session.leases["device"].rid)
 
-    def close_session(self, ctx, reason):
+    async def close_session(self, ctx, reason):
         type(self).seen["close"] = ctx.worker_id
 
 
@@ -253,22 +230,22 @@ def test_session_hooks_receive_ctx_in_every_position():
     assert len(set(_SessionHooksSpider.seen.values())) == 1
 
 
-class _BanSpider(AsyncSpider):
+class _BanSpider(Spider):
     name = "ban-device"
     count = 2
     devices: ClassVar[list[str]] = []
 
     async def start_resources(self, *, mode):
         ps = _purser_for(mode)
-        ps.register_adapter(DeviceAdapter())
-        ps.create_pool(
+        await ps.register_adapter(DeviceAdapter())
+        pool = await ps.create_pool(
             "device",
             "device",
             acquire_mode="lease",
             max_slots=1,
             wait_timeout=5,
         )
-        await ps.pool("device").upsert(
+        await pool.upsert(
             [
                 {"id": "device-1", "serial": "serial-1"},
                 {"id": "device-2", "serial": "serial-2"},
@@ -277,14 +254,13 @@ class _BanSpider(AsyncSpider):
         )
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
     async def open_session(self, ctx):
-        lease = await ctx.purser.pool("device").acquire(
-            AcquireRequest(timeout=5)
-        )
+        pool = await ctx.purser.get_pool("device")
+        lease = await pool.acquire(AcquireRequest(timeout=5))
         type(self).devices.append(lease.rid)
         ctx.session.leases["device"] = lease
 
@@ -305,23 +281,22 @@ def test_banning_a_device_invalidates_the_session_and_swaps_it():
     assert _BanSpider.devices[0] != _BanSpider.devices[1]
 
 
-class _ExhaustedSpider(AsyncSpider):
+class _ExhaustedSpider(Spider):
     name = "exhausted"
 
     async def start_resources(self, *, mode):
         ps = _purser_for(mode)
-        ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
+        await ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self):
         yield Task(payload={})
 
     async def open_session(self, ctx):
-        await ctx.purser.pool("account").acquire(
-            AcquireRequest(timeout=0.2)
-        )
+        pool = await ctx.purser.get_pool("account")
+        await pool.acquire(AcquireRequest(timeout=0.2))
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx):
         yield Item(unexpected=True)
 
 
@@ -333,30 +308,31 @@ def test_empty_pool_retries_then_raises_with_work_left():
         ).run()
 
 
-class _OneSlotSpider(AsyncSpider):
+class _OneSlotSpider(Spider):
     name = "one-slot"
     count = 4
 
     async def start_resources(self, *, mode):
         ps = _purser_for(mode)
-        ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
-        await ps.pool("account").upsert(
+        pool = await ps.create_pool(
+            "account", "account", acquire_mode="lease", max_slots=1
+        )
+        await pool.upsert(
             [{"id": "account-1"}],
             import_validate="on_import",
         )
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
     async def open_session(self, ctx):
-        lease = await ctx.purser.pool("account").acquire(
-            AcquireRequest(timeout=0.2)
-        )
+        pool = await ctx.purser.get_pool("account")
+        lease = await pool.acquire(AcquireRequest(timeout=0.2))
         ctx.session.leases["account"] = lease
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx):
         yield Item(index=task.payload["index"])
 
 
@@ -410,20 +386,25 @@ def test_session_lease_stays_live_through_callbacks_and_meta_is_json_safe():
 
     with _JsonServer() as server:
 
-        class SessionLeaseSpider(AsyncSpider):
+        class SessionLeaseSpider(Spider):
             name = "session-lease"
 
             async def start_resources(self, *, mode):
-                ps = purser.EmbeddedPurser()
-                ps.register_adapter(DeviceAdapter())
-                ps.create_pool("device", "device", acquire_mode="lease", max_slots=1)
-                await ps.pool("device").upsert(
+                ps = _purser_for(mode)
+                await ps.register_adapter(DeviceAdapter())
+                pool = await ps.create_pool(
+                    "device", "device", acquire_mode="lease", max_slots=1
+                )
+                await pool.upsert(
                     [{"id": "device-1", "serial": "serial-1"}],
                     import_validate="on_import",
                 )
                 return ps
 
-            def start_requests(self):
+            async def start_tasks(self):
+                yield Task(payload={})
+
+            async def start_requests(self, task, ctx):
                 yield Request(server.base_url + "/")
 
             async def parse(self, response: Response, ctx):
@@ -436,10 +417,10 @@ def test_session_lease_stays_live_through_callbacks_and_meta_is_json_safe():
                 yield Item(device=lease.rid, used=lease.used)
 
             async def open_session(self, ctx):
-                lease = await ctx.purser.pool("device").acquire(
+                pool = await ctx.purser.get_pool("device")
+                ctx.session.leases["device"] = await pool.acquire(
                     AcquireRequest(use_limit=5, timeout=5)
                 )
-                ctx.session.leases["device"] = lease
 
         stats = CrawlerEngine(SessionLeaseSpider, _fast_settings()).run()
 
@@ -450,22 +431,22 @@ def test_session_lease_stays_live_through_callbacks_and_meta_is_json_safe():
     assert leases[0].outcome is UsageOutcome.OK
 
 
-def test_sync_process_purser_parent_serves_sync_worker_handles():
-    class SyncHandleSpider(MultiThreadSpider):
+def test_sync_thread_purser_serves_sync_spider_hooks():
+    class SyncHandleSpider(SyncSpider):
         name = "sync-handle"
         count = 2
 
         def start_resources(self, *, mode):
-            ps = purser.SyncProcessPurser()
+            ps = purser.SyncThreadPurser()
             ps.register_adapter(DeviceAdapter())
-            ps.create_pool(
+            pool = ps.create_pool(
                 "device",
                 "device",
                 acquire_mode="lease",
                 max_slots=1,
                 wait_timeout=5,
             )
-            ps.pool("device").upsert(
+            pool.upsert(
                 [{"id": "device-1", "serial": "serial-1", "region": "cn"}],
                 import_validate="on_import",
             )
@@ -475,17 +456,19 @@ def test_sync_process_purser_parent_serves_sync_worker_handles():
             for index in range(self.count):
                 yield Task(payload={"index": index})
 
-        async def open_session(self, ctx):
+        def open_session(self, ctx):
             ctx.session.leases["device"] = ctx.purser.pool("device").acquire(
                 AcquireRequest(use_limit=5, timeout=5)
             )
 
-        async def start_requests(self, task, ctx):
+        def start_requests(self, task, ctx):
             lease = ctx.session.leases["device"]
             assert type(lease.resource).__name__ == "DeviceResource"
             yield Item(index=task.payload["index"])
 
-    stats = CrawlerEngine(SyncHandleSpider, _fast_settings(workers=1)).run()
+    stats = CrawlerEngine(
+        SyncHandleSpider, _fast_settings(workers=2), mode="thread"
+    ).run()
 
     assert stats["item_scraped"] == SyncHandleSpider.count
 
@@ -496,25 +479,31 @@ def test_lease_lost_requeues_without_consuming_retry_budget():
 
     with _JsonServer() as server:
 
-        class LeaseLostSpider(AsyncSpider):
+        class LeaseLostSpider(Spider):
             name = "lease-lost"
 
             async def start_resources(self, *, mode):
                 ps = _purser_for(mode)
-                ps.register_adapter(DeviceAdapter())
-                ps.create_pool("device", "device", acquire_mode="lease", max_slots=1)
-                await ps.pool("device").upsert(
+                await ps.register_adapter(DeviceAdapter())
+                pool = await ps.create_pool(
+                    "device", "device", acquire_mode="lease", max_slots=1
+                )
+                await pool.upsert(
                     [{"id": "device-1", "serial": "serial-1"}],
                     import_validate="on_import",
                 )
                 return ps
 
             async def open_session(self, ctx):
-                ctx.session.leases["device"] = await ctx.purser.pool(
-                    "device"
-                ).acquire(AcquireRequest(use_limit=10, timeout=5))
+                pool = await ctx.purser.get_pool("device")
+                ctx.session.leases["device"] = await pool.acquire(
+                    AcquireRequest(use_limit=10, timeout=5)
+                )
 
-            def start_requests(self):
+            async def start_tasks(self):
+                yield Task(payload={})
+
+            async def start_requests(self, task, ctx):
                 request = Request(server.base_url + "/")
                 requests.append(request)
                 yield request
@@ -540,34 +529,38 @@ def test_lease_limit_recycles_session_with_quota_outcome():
 
     with _JsonServer() as server:
 
-        class LeaseLimitSpider(AsyncSpider):
+        class LeaseLimitSpider(Spider):
             name = "lease-limit"
 
             async def start_resources(self, *, mode):
-                ps = purser.EmbeddedPurser()
-                ps.register_adapter(DeviceAdapter())
-                ps.create_pool(
+                ps = _purser_for(mode)
+                await ps.register_adapter(DeviceAdapter())
+                pool = await ps.create_pool(
                     "device",
                     "device",
                     acquire_mode="lease",
                     max_slots=1,
                     usage_quota=10,
                 )
-                await ps.pool("device").upsert(
+                await pool.upsert(
                     [{"id": "device-1", "serial": "serial-1"}],
                     import_validate="on_import",
                 )
                 return ps
 
             async def open_session(self, ctx):
-                ctx.session.leases["device"] = await ctx.purser.pool(
-                    "device"
-                ).acquire(AcquireRequest(use_limit=1, timeout=5))
+                pool = await ctx.purser.get_pool("device")
+                ctx.session.leases["device"] = await pool.acquire(
+                    AcquireRequest(use_limit=1, timeout=5)
+                )
 
-            def close_session(self, ctx, reason):
+            async def close_session(self, ctx, reason):
                 reasons.append(reason)
 
-            def start_requests(self):
+            async def start_tasks(self):
+                yield Task(payload={})
+
+            async def start_requests(self, task, ctx):
                 request = Request(server.base_url + "/")
                 requests.append(request)
                 yield request

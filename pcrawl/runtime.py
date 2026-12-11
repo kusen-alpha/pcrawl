@@ -10,7 +10,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 from .downloader import build_downloader
-from .exceptions import CloseSpider, IgnoreRequest
+from .exceptions import CloseSpider, IgnoreRequest, SyntaxMismatch
 from .http import Request, RequestFailure, Response
 from .item import Item
 from .log import logformatter_adapter
@@ -45,29 +45,26 @@ from .signals import (
     WORKER_STOPPED,
     SignalManager,
 )
-from .spider import Spider, SpiderContext
+from .spider import SpiderContext, SpiderInstance, SyncSpiderContext
 from .stats import Stats
 from .task import Task
 from .throttle import InLoopThrottle
 from .utils import (
-    call_maybe_ctx,
-    call_spider_callback,
-    call_with_ctx_reason,
-    call_with_task_context,
-    iter_results,
-    maybe_await,
+    Caller,
     resolve_callable,
     serialize_callable,
 )
 
 logger = logging.getLogger("pcrawl.runtime")
 
+SpiderCtx = SpiderContext | SyncSpiderContext
+
 
 class WorkerRuntime:
     def __init__(
         self,
         *,
-        spider: Spider,
+        spider: SpiderInstance,
         settings: Settings,
         task_queue: TaskQueue,
         request_queue: RequestQueue,
@@ -77,6 +74,7 @@ class WorkerRuntime:
         signals: SignalManager | None = None,
         stats: Stats | None = None,
         external_stop: Any = None,
+        caller: Caller | None = None,
         normalize_callbacks: bool = False,
         seeding_done: Any = None,
         throttle: Any = None,
@@ -91,6 +89,7 @@ class WorkerRuntime:
         self.signals = signals or SignalManager()
         self.stats = stats or Stats()
         self.external_stop = external_stop
+        self.caller = caller or Caller(spider.syntax)
         self.normalize_callbacks = normalize_callbacks
         self.seeding_done = seeding_done
         self.throttle = throttle
@@ -156,13 +155,17 @@ class WorkerRuntime:
         self.downloader = build_downloader(self.settings, self.throttle)
         if self.settings.robotstxt_obey:
             self.robots = RobotsPolicy(self.settings, self.downloader)
-        self.downloader_middlewares = DownloaderMiddlewareManager(self.settings)
-        self.spider_middlewares = SpiderMiddlewareManager(self.settings)
-        self.pipelines = PipelineManager(self.settings)
+        self.downloader_middlewares = DownloaderMiddlewareManager(
+            self.settings, self.caller
+        )
+        self.spider_middlewares = SpiderMiddlewareManager(self.settings, self.caller)
+        self.pipelines = PipelineManager(self.settings, self.caller)
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         await self.downloader_middlewares.open()
         await self.pipelines.open(self.spider)
-        await self.signals.send(WORKER_STARTED, worker_id=self.worker_id, spider=self.spider)
+        await self.signals.send(
+            WORKER_STARTED, caller=self.caller, worker_id=self.worker_id, spider=self.spider
+        )
 
         try:
             while not self._should_stop():
@@ -196,7 +199,12 @@ class WorkerRuntime:
                 await self.downloader_middlewares.close()
             if self.downloader is not None:
                 await self.downloader.close()
-            await self.signals.send(WORKER_STOPPED, worker_id=self.worker_id, spider=self.spider)
+            await self.signals.send(
+                WORKER_STOPPED,
+                caller=self.caller,
+                worker_id=self.worker_id,
+                spider=self.spider,
+            )
 
     async def _heartbeat_loop(self) -> None:
         interval = max(1.0, float(self.settings.inflight_timeout) / 3)
@@ -242,8 +250,7 @@ class WorkerRuntime:
             return self.purser
         if self.handoff is None:
             return None
-        self.purser = await asyncio.to_thread(
-            open_worker_purser,
+        self.purser = await open_worker_purser(
             self.handoff.address,
             self.handoff.typed_resource_types(),
             self.handoff.pools,
@@ -289,31 +296,48 @@ class WorkerRuntime:
             self.downloader.cookies = session.cookies
         ctx = self._context(session)
         try:
-            await call_maybe_ctx(self.spider.open_session, ctx)
+            await self.caller.call(self.spider.open_session, ctx=ctx, ctx_leading=True)
         except self._limit:
-            await session.release_all(outcome=quota_outcome())
+            await session.release_all(
+                caller=self.caller, outcome=quota_outcome()
+            )
             raise
         except BaseException:
-            await session.release_all()
+            await session.release_all(caller=self.caller)
             raise
 
-        await self.signals.send(SESSION_OPENED, worker_id=self.worker_id, session=session)
+        await self.signals.send(
+            SESSION_OPENED,
+            caller=self.caller,
+            worker_id=self.worker_id,
+            session=session,
+        )
         return session
 
     async def _close_session(self, session: WorkerSession, reason: str) -> None:
         ctx = self._context(session)
         try:
-            await call_with_ctx_reason(self.spider.close_session, ctx, reason)
+            await self.caller.call(
+                self.spider.close_session, reason, ctx=ctx, ctx_leading=True
+            )
+        except SyntaxMismatch:
+            raise
         except Exception:
             logger.exception("spider.close_session failed")
         finally:
             if self.downloader is not None:
                 self.downloader.cookies = None
-            await session.release_all()
-            await self.signals.send(SESSION_CLOSED, worker_id=self.worker_id, session=session)
+            await session.release_all(caller=self.caller)
+            await self.signals.send(
+                SESSION_CLOSED,
+                caller=self.caller,
+                worker_id=self.worker_id,
+                session=session,
+            )
 
-    def _context(self, session: WorkerSession | None) -> SpiderContext:
-        return SpiderContext(
+    def _context(self, session: WorkerSession | None) -> SpiderCtx:
+        cls = SpiderContext if self.caller.syntax == "async" else SyncSpiderContext
+        return cls(
             spider=self.spider,
             settings=self.settings,
             session=session,
@@ -367,7 +391,9 @@ class WorkerRuntime:
 
     async def _run_session(self, session: WorkerSession) -> None:
         ctx = self._context(session)
-        routes = await call_maybe_ctx(self.spider.session_routes, ctx)
+        routes = await self.caller.call(
+            self.spider.session_routes, ctx=ctx, ctx_leading=True
+        )
         idle_since: float | None = None
 
         while not self._should_stop():
@@ -401,6 +427,8 @@ class WorkerRuntime:
                     await self.task_queue.nack(item, delay=0.0)
                     logger.warning("task %s requeued after session abort: %s", item.id, exc)
                     return
+                except SyntaxMismatch:
+                    raise
                 except Exception as exc:
                     await self._retry_or_drop(item, exc, ctx)
                 finally:
@@ -430,10 +458,10 @@ class WorkerRuntime:
         self, session: WorkerSession, exc: BaseException
     ) -> None:
         if isinstance(exc, self._limit):
-            await session.invalidate(quota_outcome())
+            session.invalidate(quota_outcome())
             self._session_close_reason = f"quota_exhausted:{type(exc).__name__}"
         else:
-            await session.invalidate()
+            session.invalidate()
             self._session_close_reason = f"lease_lost:{type(exc).__name__}"
 
     @staticmethod
@@ -443,13 +471,15 @@ class WorkerRuntime:
             return f"session_invalidated:{outcome}" if outcome else "session_invalidated"
         return None
 
-    async def _process_task(self, task: Task, ctx: SpiderContext) -> None:
+    async def _process_task(self, task: Task, ctx: SpiderCtx) -> None:
         self.stats.inc("task_received")
-        await self.signals.send(TASK_RECEIVED, task=task, worker_id=self.worker_id)
+        await self.signals.send(
+            TASK_RECEIVED, caller=self.caller, task=task, worker_id=self.worker_id
+        )
         assert self.spider_middlewares is not None
         try:
             task = await self.spider_middlewares.process_task(task, self.spider, ctx)
-            results = await call_with_task_context(self.spider.start_requests, task, ctx)
+            results = self.caller.results(self.spider.start_requests, task, ctx=ctx)
             await self._consume(results, ctx, parent_task_id=task.id)
         except CloseSpider as exc:
             await self.task_queue.ack(task)
@@ -461,9 +491,11 @@ class WorkerRuntime:
             return
         self.stats.inc("task_succeeded")
         await self.task_queue.ack(task)
-        await self.signals.send(TASK_SUCCEEDED, task=task, worker_id=self.worker_id)
+        await self.signals.send(
+            TASK_SUCCEEDED, caller=self.caller, task=task, worker_id=self.worker_id
+        )
 
-    async def _retry_or_drop(self, task: Task, exc: BaseException, ctx: SpiderContext) -> None:
+    async def _retry_or_drop(self, task: Task, exc: BaseException, ctx: SpiderCtx) -> None:
         max_retries = (
             task.max_retries
             if task.max_retries is not None
@@ -471,10 +503,18 @@ class WorkerRuntime:
         )
         task.retries += 1
         try:
-            await maybe_await(self.spider.on_task_error(task, exc, ctx))
+            await self.caller.call(self.spider.on_task_error, task, exc, ctx=ctx)
+        except SyntaxMismatch:
+            raise
         except Exception:
             logger.exception("spider.on_task_error failed")
-        await self.signals.send(TASK_FAILED, task=task, exception=exc, worker_id=self.worker_id)
+        await self.signals.send(
+            TASK_FAILED,
+            caller=self.caller,
+            task=task,
+            exception=exc,
+            worker_id=self.worker_id,
+        )
         if task.retries <= max_retries:
             self.stats.inc("task_retried")
             await self.task_queue.nack(task, delay=self.settings.task_retry_delay)
@@ -500,22 +540,33 @@ class WorkerRuntime:
         self,
         task: Task,
         exc: BaseException,
-        ctx: SpiderContext,
+        ctx: SpiderCtx,
     ) -> None:
         try:
-            await maybe_await(self.spider.on_task_dropped(task, exc, ctx))
+            await self.caller.call(self.spider.on_task_dropped, task, exc, ctx=ctx)
+        except SyntaxMismatch:
+            raise
         except Exception:
             logger.exception("spider.on_task_dropped failed")
         await self.signals.send(
-            TASK_DROPPED, task=task, exception=exc, worker_id=self.worker_id
+            TASK_DROPPED,
+            caller=self.caller,
+            task=task,
+            exception=exc,
+            worker_id=self.worker_id,
         )
 
-    async def _process_request(self, request: Request, ctx: SpiderContext) -> None:
+    async def _process_request(self, request: Request, ctx: SpiderCtx) -> None:
         self.stats.inc("request_received")
-        await self.signals.send(REQUEST_RECEIVED, request=request, worker_id=self.worker_id)
+        await self.signals.send(
+            REQUEST_RECEIVED,
+            caller=self.caller,
+            request=request,
+            worker_id=self.worker_id,
+        )
         await self._handle_request(request, ctx)
 
-    async def _handle_request(self, request: Request, ctx: SpiderContext) -> None:
+    async def _handle_request(self, request: Request, ctx: SpiderCtx) -> None:
         assert self.downloader_middlewares is not None
         assert self.downloader is not None
 
@@ -541,6 +592,8 @@ class WorkerRuntime:
             return
         except self._session_abort:
             raise
+        except SyntaxMismatch:
+            raise
         except Exception as exc:
             await self._on_request_error(request, exc, ctx)
             return
@@ -562,11 +615,8 @@ class WorkerRuntime:
 
         callback = resolve_callable(self.spider, request.callback, self.spider.parse)
         try:
-            results = await call_spider_callback(
-                callback,
-                response,
-                ctx,
-                request.cb_kwargs,
+            results = self.caller.results(
+                callback, response, ctx=ctx, kwargs=request.cb_kwargs
             )
             await self._consume(results, ctx, parent_task_id=request.parent_task_id)
         except CloseSpider as exc:
@@ -579,12 +629,15 @@ class WorkerRuntime:
             return
         except self._session_abort:
             raise
+        except SyntaxMismatch:
+            raise
         except Exception as exc:
             await self.request_queue.ack(request)
             self.stats.inc("request_failed")
             self._count_domain(request.url, "failed")
             await self.signals.send(
                 REQUEST_FAILED,
+                caller=self.caller,
                 request=request,
                 exception=exc,
                 response=response,
@@ -609,7 +662,12 @@ class WorkerRuntime:
         self.stats.inc("request_succeeded")
         self._count_domain(request.url, "succeeded")
         await self.request_queue.ack(request)
-        await self.signals.send(REQUEST_SUCCEEDED, request=request, worker_id=self.worker_id)
+        await self.signals.send(
+            REQUEST_SUCCEEDED,
+            caller=self.caller,
+            request=request,
+            worker_id=self.worker_id,
+        )
 
     def _log(self, logkws: Mapping[str, Any] | None) -> None:
         if not logkws:
@@ -632,14 +690,17 @@ class WorkerRuntime:
         self,
         request: Request,
         failure: RequestFailure,
-        ctx: SpiderContext,
+        ctx: SpiderCtx,
     ) -> None:
         try:
-            await maybe_await(self.spider.on_request_dropped(request, failure, ctx))
+            await self.caller.call(self.spider.on_request_dropped, request, failure, ctx=ctx)
+        except SyntaxMismatch:
+            raise
         except Exception:
             logger.exception("spider.on_request_dropped failed")
         await self.signals.send(
             REQUEST_DROPPED,
+            caller=self.caller,
             request=request,
             failure=failure,
             worker_id=self.worker_id,
@@ -666,7 +727,7 @@ class WorkerRuntime:
         self,
         request: Request,
         exc: BaseException | None,
-        ctx: SpiderContext,
+        ctx: SpiderCtx,
         response: Response | None = None,
     ) -> None:
         max_retries = (
@@ -683,6 +744,7 @@ class WorkerRuntime:
         )
         await self.signals.send(
             REQUEST_FAILED,
+            caller=self.caller,
             request=request,
             exception=exc,
             response=response,
@@ -691,13 +753,15 @@ class WorkerRuntime:
         errback = resolve_callable(self.spider, request.errback, None)
         if errback is not None:
             try:
-                results = await call_spider_callback(errback, failure, ctx)
+                results = self.caller.results(errback, failure, ctx=ctx)
                 await self._consume(results, ctx, parent_task_id=request.parent_task_id)
             except CloseSpider as close_exc:
                 await self.request_queue.ack(request)
                 self.request_close(close_exc.reason)
                 return
             except self._session_abort:
+                raise
+            except SyntaxMismatch:
                 raise
             except Exception:
                 logger.exception("errback failed for request %s", request.url)
@@ -761,14 +825,15 @@ class WorkerRuntime:
     async def _consume(
         self,
         results: Any,
-        ctx: SpiderContext,
+        ctx: SpiderCtx,
         parent_task_id: str | None = None,
     ) -> None:
-        async for result in iter_results(results):
+        async for result in results:
             if isinstance(result, Task):
                 if not result.id:
                     result.id = Task().id
-                await self.task_queue.put(result)
+                if not await self.task_queue.put(result):
+                    self.stats.inc("task_filtered")
             elif isinstance(result, Request):
                 if not result.parent_task_id:
                     result.parent_task_id = parent_task_id
@@ -785,18 +850,20 @@ class WorkerRuntime:
                     "expected Task, Request, Item or mapping"
                 )
 
-    async def _process_item(self, item: Item, ctx: SpiderContext) -> None:
+    async def _process_item(self, item: Item, ctx: SpiderCtx) -> None:
         assert self.spider_middlewares is not None
         assert self.pipelines is not None
         item = await self.spider_middlewares.process_item(item, self.spider, ctx)
         item = await self.pipelines.process_item(item, self.spider, ctx)
         self.stats.inc("item_scraped")
-        await self.signals.send(ITEM_SCRAPED, item=item, worker_id=self.worker_id)
+        await self.signals.send(
+            ITEM_SCRAPED, caller=self.caller, item=item, worker_id=self.worker_id
+        )
 
     async def _download_with_middlewares(
         self,
         request: Request,
-        ctx: SpiderContext,
+        ctx: SpiderCtx,
     ) -> Response | Request:
         assert self.downloader_middlewares is not None
         assert self.downloader is not None

@@ -19,7 +19,7 @@ flowchart LR
 
 | 执行模式 | 后端 | 在途恢复 |
 | --- | --- | --- |
-| `inline` / `async` | `MemoryTaskQueue` + `MemoryRequestQueue` | 同进程内重试与延迟重投 |
+| `inline` | `MemoryTaskQueue` + `MemoryRequestQueue` | 同进程内重试与延迟重投 |
 | `thread` | 同上，线程安全 | 线程异常退出时由运行时显式 nack |
 | `process` | `SharedMemoryTaskQueue` + `SharedMemoryRequestQueue`（`multiprocessing.Manager`） | 心跳续期 + 超时兜底 + worker 崩溃即时回收 |
 
@@ -49,11 +49,11 @@ pcrawl 只面向单机。0.3.0 移除了 Redis 队列与 `QUEUE_BACKEND` / `REDI
 `Task` 是业务单元，不含 HTTP 字段：
 
 ```python
-from pcrawl import AsyncSpider, Task
+from pcrawl import Spider, Task
 
 
-class Spider(AsyncSpider):
-    def start_tasks(self):
+class ListSpider(Spider):
+    async def start_tasks(self, ctx=None):
         for page in range(1, 51):
             yield Task(route="list", payload={"page": page}, priority=10)
 ```
@@ -74,7 +74,7 @@ task 的 `start_requests` 成功返回后即 ack；抛异常走重试，`IgnoreR
 `Request` 是 HTTP 工作单元，支持从回调继续产出：
 
 ```python
-def parse(self, response, ctx):
+async def parse(self, response, ctx=None):
     for href in response.css("a::attr(href)").getall():
         yield response.follow(href, callback=self.parse_detail)
 ```
@@ -101,6 +101,8 @@ def parse(self, response, ctx):
 - `request.dont_filter=True` 或 `put(..., skip_dedup=True)` 跳过判重；
 - 共享内存后端把指纹表放在 `Manager` 字典里，process 模式的所有 worker 共享同一份；
 - 被去重过滤的请求不会重新入队，也不会触发回调；stats 记为 `request_filtered`。
+
+Task 队列同样支持去重，默认关闭：`TASK_DEDUP_TTL=0`。开启后按 `route + payload` 生成指纹（不含 `id`/`created_at`/`retries`/`priority`），`Task(dont_filter=True)` 跳过判重，被过滤的任务计 `task_filtered`；`nack` 重投与崩溃恢复重投不重新判重。容量由 `TASK_DEDUP_CAPACITY` 控制（默认 `1_000_000`）。
 
 ## 排序
 
@@ -140,9 +142,11 @@ def parse(self, response, ctx):
 `route` 是字符串标签。`Spider.session_routes(ctx)` 返回该会话可领取的 route 集合，worker 的 Task/Request claim 都按它过滤，适合让持有特定账号、浏览器或代理的会话只处理对应工作：
 
 ```python
-def session_routes(self, ctx):
+async def session_routes(self, ctx):
     return {f"account:{ctx.session.user['account']['id']}"}
 ```
+
+`SyncSpider` 写出同名同步版本即可（`def start_tasks(self, ctx=None)`、`def session_routes(self, ctx)`），回调、中间件与 Pipeline 同理。
 
 | 返回值 | 领取范围 |
 | --- | --- |

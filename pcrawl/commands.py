@@ -111,9 +111,6 @@ def setting_overrides(
         value = getattr(args, field, None)
         if value is not None:
             changes[field] = value
-    purser = getattr(args, "purser", None)
-    if purser is not None:
-        changes["purser_mode"] = purser
     output = getattr(args, "output", None)
     output_append = getattr(args, "output_append", None)
     if output and output_append:
@@ -291,8 +288,14 @@ class CrawlCommand(Command):
             metavar="NAME=VALUE",
             help="pass a spider argument, repeatable; values accept Python literals",
         )
+        parser.add_argument(
+            "--mode",
+            choices=("inline", "thread", "process"),
+            default="inline",
+            help="execution topology; the spider syntax is fixed by its base "
+            "class (default: inline)",
+        )
         parser.add_argument("--workers", type=int)
-        parser.add_argument("--purser", choices=("auto", "off", "embedded", "local"))
         parser.add_argument("--keep-alive", action="store_true", default=None)
         parser.add_argument(
             "-O",
@@ -320,6 +323,7 @@ class CrawlCommand(Command):
         engine = CrawlerEngine(
             spider_cls,
             changes,
+            mode=args.mode,
             settings_module=module,
             spider_args=spider_arg_overrides(args),
         )

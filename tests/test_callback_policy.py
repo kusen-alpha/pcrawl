@@ -60,14 +60,17 @@ def _make_spider(server):
     class CallbackSpider(Spider):
         name = "callback-policy"
 
-        def start_requests(self):
+        async def start_tasks(self):
+            yield Task(payload={})
+
+        async def start_requests(self, task, ctx):
             yield Request(server.base_url + "/bad", callback="boom")
             yield Request(server.base_url + "/good", callback="parse_ok")
 
-        def boom(self, response):
+        async def boom(self, response):
             raise RuntimeError("bad parse")
 
-        def parse_ok(self, response):
+        async def parse_ok(self, response):
             yield Item(ok=True)
 
     return CallbackSpider
@@ -96,12 +99,12 @@ def test_spider_middleware_process_item_runs_before_pipelines():
     seen: list[str] = []
 
     class UpperMiddleware:
-        def process_item(self, item, spider, ctx):
+        async def process_item(self, item, spider, ctx):
             seen.append("middleware")
             return Item(label=str(item["label"]).upper())
 
     class EchoPipeline:
-        def process_item(self, item, spider, ctx):
+        async def process_item(self, item, spider, ctx):
             seen.append("pipeline")
             return item
 
@@ -109,16 +112,16 @@ def test_spider_middleware_process_item_runs_before_pipelines():
         name = "spider-middleware-item"
         custom_settings = Settings(spider_middlewares=(UpperMiddleware,))
 
-        def start_tasks(self):
+        async def start_tasks(self):
             yield Task(payload={})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Item(label="lower")
 
     final: list[Item] = []
 
     class CollectPipeline:
-        def process_item(self, item, spider, ctx):
+        async def process_item(self, item, spider, ctx):
             final.append(item)
             return item
 

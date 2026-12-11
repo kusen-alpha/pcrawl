@@ -6,20 +6,19 @@ from types import ModuleType
 import pytest
 
 from pcrawl import (
-    AsyncSpider,
     ConfigError,
     Item,
-    MultiProcessSpider,
-    MultiThreadSpider,
     Request,
     Response,
     Spider,
+    SyncSpider,
 )
 from pcrawl.cli import _setting_overrides, build_parser
 from pcrawl.engine import CrawlerEngine
 from pcrawl.middleware import DownloaderMiddlewareManager
 from pcrawl.pipeline import PipelineManager
 from pcrawl.settings import Settings
+from pcrawl.utils import Caller
 
 
 class SettingsSpider(Spider):
@@ -105,36 +104,37 @@ def test_spider_settings_attribute_is_rejected() -> None:
         CrawlerEngine(LegacySettingsSpider, settings_module=project)
 
 
-def test_spider_execution_mode_is_defined_by_class() -> None:
+def test_syntax_and_mode_are_separate_axes() -> None:
+    assert CrawlerEngine(Spider).syntax == "async"
+    assert CrawlerEngine(SyncSpider).syntax == "sync"
     assert CrawlerEngine(Spider).mode == "inline"
-    assert CrawlerEngine(AsyncSpider).mode == "async"
-    assert CrawlerEngine(MultiThreadSpider).mode == "thread"
-    assert CrawlerEngine(MultiProcessSpider).mode == "process"
+    assert CrawlerEngine(SyncSpider, mode="thread").mode == "thread"
+    assert CrawlerEngine(Spider, mode="process").mode == "process"
 
 
 def test_execution_mode_cannot_be_configured_through_settings() -> None:
     with pytest.raises(ConfigError):
-        CrawlerEngine(AsyncSpider, {"MODE": "inline"})
+        CrawlerEngine(Spider, {"MODE": "inline"})
     with pytest.raises(ConfigError):
-        CrawlerEngine(AsyncSpider, Settings(mode="async"))
+        CrawlerEngine(Spider, Settings(mode="async"))
 
     project = ModuleType("pcrawl_preset_settings")
     project.MODE = "thread"
     with pytest.raises(ConfigError):
-        CrawlerEngine(AsyncSpider, settings_module=project)
+        CrawlerEngine(Spider, settings_module=project)
 
-    class CustomAsyncSpider(AsyncSpider):
+    class CustomModeSpider(Spider):
         custom_settings = {"MODE": "inline"}
 
     with pytest.raises(ConfigError):
-        CrawlerEngine(CustomAsyncSpider)
+        CrawlerEngine(CustomModeSpider)
 
 
-def test_embedded_purser_is_rejected_for_thread_and_process_modes() -> None:
-    with pytest.raises(ConfigError):
-        CrawlerEngine(MultiThreadSpider, {"purser_mode": "embedded"})
-    with pytest.raises(ConfigError):
-        CrawlerEngine(MultiProcessSpider, {"purser_mode": "embedded"})
+def test_retired_purser_mode_setting_is_rejected() -> None:
+    with pytest.raises(ConfigError, match="purser_mode was removed"):
+        Settings(purser_mode="embedded").validate()
+    with pytest.raises(ConfigError, match="purser_mode was removed"):
+        Settings(PURSER_MODE="embedded").validate()
 
 
 @pytest.mark.asyncio
@@ -142,28 +142,28 @@ async def test_middleware_and_pipeline_priorities() -> None:
     calls: list[str] = []
 
     class FirstMiddleware:
-        def process_request(self, request, spider, ctx):
+        async def process_request(self, request, spider, ctx):
             calls.append("first-request")
 
-        def process_response(self, request, response, spider, ctx):
+        async def process_response(self, request, response, spider, ctx):
             calls.append("first-response")
             return response
 
     class SecondMiddleware:
-        def process_request(self, request, spider, ctx):
+        async def process_request(self, request, spider, ctx):
             calls.append("second-request")
 
-        def process_response(self, request, response, spider, ctx):
+        async def process_response(self, request, response, spider, ctx):
             calls.append("second-response")
             return response
 
     class FirstPipeline:
-        def process_item(self, item, spider, ctx):
+        async def process_item(self, item, spider, ctx):
             calls.append("first-pipeline")
             return item
 
     class SecondPipeline:
-        def process_item(self, item, spider, ctx):
+        async def process_item(self, item, spider, ctx):
             calls.append("second-pipeline")
             return item
 
@@ -174,10 +174,10 @@ async def test_middleware_and_pipeline_priorities() -> None:
     request = Request("http://example.com/")
     response = Response(request.url, 200, {}, b"ok", request)
 
-    middleware = DownloaderMiddlewareManager(settings)
+    middleware = DownloaderMiddlewareManager(settings, Caller("async"))
     await middleware.process_request(request, None, None)
     await middleware.process_response(request, response, None, None)
-    pipeline = PipelineManager(settings)
+    pipeline = PipelineManager(settings, Caller("async"))
     await pipeline.process_item(Item(value=1), None, None)
 
     assert calls == [
@@ -262,6 +262,10 @@ def test_inflight_and_dedup_settings_are_validated() -> None:
         Settings(inflight_timeout=0).validate()
     with pytest.raises(ConfigError, match="request_dedup_capacity"):
         Settings(request_dedup_capacity=-1).validate()
+    with pytest.raises(ConfigError, match="task_dedup_ttl"):
+        Settings(task_dedup_ttl=-1).validate()
+    with pytest.raises(ConfigError, match="task_dedup_capacity"):
+        Settings(task_dedup_capacity=-1).validate()
     with pytest.raises(ConfigError, match="robotstxt_cache_ttl"):
         Settings(robotstxt_cache_ttl=-1).validate()
 

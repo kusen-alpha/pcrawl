@@ -11,6 +11,7 @@ CrawlerEngine(
     spider: type[Spider] | Spider,
     settings: Settings | Mapping[str, Any] | None = None,
     *,
+    mode: str | None = None,
     settings_module: str | ModuleType | None = None,
     spider_args: Mapping[str, Any] | None = None,
     task_queue: TaskQueue | None = None,
@@ -22,14 +23,15 @@ CrawlerEngine(
 
 | 属性/方法 | 说明 |
 | --- | --- |
-| `mode` | 由 Spider 类解析出的 `inline` / `async` / `thread` / `process` |
+| `mode` | 执行模式：`inline` / `thread` / `process`；`workers` 来自 `Settings` |
+| `syntax` | 蜘蛛语法：`async` / `sync`，由基类决定 |
 | `settings` | 合并后的 `Settings` |
 | `signals` / `stats` | 引擎级信号与统计 |
 | `purser` | `start_resources` 返回的 purser 实例；运行结束后置回 `None` |
 | `run()` | 同步执行，返回 `stats.snapshot()` |
 | `run_async()` | 在已有事件循环中执行 |
 
-构造时会完成设置合并、模式解析和 `validate()`；`thread` / `process` 显式使用 `purser_mode="embedded"` 会立即报 `ConfigError`。
+构造时会完成设置合并、模式解析、蜘蛛钩子复核与组件校验；语法与模式不符、门面不匹配、定义已退役的 `settings` / `resources` 类属性都会立即报 `ConfigError`。`Settings` 中的 `MODE` / `PCRAWL_MODE` 与小写 `purser_mode` 一律拒绝。
 
 `spider_args` 交给 Spider 构造函数，等价 Scrapy 的 `CrawlerProcess.crawl(MySpider, **kwargs)`：父实例与 `thread` / `process` 模式下每个 worker 的新实例都收到同一份参数。只接受 Spider 类；传入实例时再给 `spider_args` 会报 `ConfigError`。`process` 模式下参数需要可 pickle。
 
@@ -38,16 +40,14 @@ CrawlerEngine(
 
 ## Spider
 
-| 类 | 说明 |
-| --- | --- |
-| `Spider` | `inline` 基类 |
-| `AsyncSpider` | `execution_mode="async"` |
-| `MultiThreadSpider` | `execution_mode="thread"`；每个线程独立 Spider |
-| `MultiProcessSpider` | `execution_mode="process"`；每个子进程独立 Spider |
+| 类 | 语法 | 说明 |
+| --- | --- | --- |
+| `Spider` | `async` | 异步钩子（`async def` / 异步生成器） |
+| `SyncSpider` | `sync` | 阻塞钩子（`def` / 生成器） |
 
-钩子详见 [Spider 钩子](spider.md)。`Spider.logger` 返回带 `spider` 字段的 `SpiderLoggerAdapter`。
+两种基类都能运行在 `inline` / `thread` / `process` 三种模式下，模式由 `CrawlerEngine(..., mode=...)` 决定。钩子详见 [Spider 钩子](spider.md)。`Spider.logger` 返回带 `spider` 字段的 `SpiderLoggerAdapter`。
 
-### `SpiderContext`
+### `SpiderContext` / `SyncSpiderContext`
 
 ```python
 SpiderContext(
@@ -56,12 +56,18 @@ SpiderContext(
 )
 ```
 
+| 成员 | `SpiderContext`（async） | `SyncSpiderContext`（sync） |
+| --- | --- | --- |
+| `purser` | 异步门面；`await ctx.purser.get_pool(name)` | 阻塞门面；`ctx.purser.pool(name)` |
+| `invalidate(outcome)` | `await ctx.invalidate(outcome)` | `ctx.invalidate(outcome)` |
+
+两个上下文其余成员完全一致：
+
 | 成员 | 说明 |
 | --- | --- |
-| `purser` | `start_resources` 返回的 purser 实例；`ctx.purser.pool(name)` 取池 |
 | `session` | 当前 `WorkerSession`；seed 阶段为 `None` |
-| `await invalidate(outcome)` | 标记会话不可用；当前条目结束后回收会话 |
 | `user` | `session.user` 的快捷方式；无会话时访问会报 `ConfigError` |
+| `settings` / `stats` / `signals` / `worker_id` / `runtime` / `downloader` | 与其名字对应的入口 |
 
 ## 数据对象
 
@@ -170,17 +176,19 @@ pcrawl 不导出任何资源包装类型；资源 API 全部来自 purser：
 
 | 对象 | 来源 | 说明 |
 | --- | --- | --- |
-| `EmbeddedPurser` | `purser` | `inline` / `async` 模式使用的进程内实现（`Purser` 的别名） |
-| `ProcessPurser` / `SyncProcessPurser` | `purser` | `thread` / `process` 模式使用的本地调度进程门面；worker 侧用对应的 `worker(address)` 入口连接 |
-| `ResourcePool` / `RemotePool` / `SyncRemotePool` | `purser` | `create_pool()` / `pool(name)` 的返回值；方法同名同形，`RemotePool` 全为 `async`，`SyncRemotePool` 为同步 |
-| `Lease` / `StatelessLease` / `RemoteLease` | `purser` | `pool.acquire()` 的返回值；`payload`、`resource`、`rid`、`used`、`outcome`、`release(...)`、`ban(reason=...)` |
+| `Purser` / `SyncPurser` | `purser` | `inline` 模式使用的进程内门面，异步 / 阻塞各一 |
+| `ThreadPurser` / `SyncThreadPurser` | `purser` | `thread` 模式的门面 |
+| `ProcessPurser` / `SyncProcessPurser` | `purser` | `process` 模式的门面；worker 侧用 `worker(address)` 入口连接 |
+| `ResourcePool` / `RemotePool` / `SyncRemotePool` | `purser` | `get_pool()` / `pool()` 的返回值；`RemotePool` 全为 `async`，`SyncRemotePool` 为同步 |
+| `Lease` / `StatelessLease` / `RemoteLease` / `SyncRemoteLease` | `purser` | `pool.acquire()` 的返回值；`payload`、`resource`、`rid`、`used`、`outcome`、`mark_used(...)`、`renew(...)`、`release(...)`、`ban(reason=...)` |
 | `AcquireRequest` / `UsageOutcome` | `purser` | 获取参数与归还结果枚举 |
-| 资源异常 | `purser` | `PoolEmpty`、`PoolExhausted`、`QuotaExceeded`、`NoSuitableResource`、`LeaseLost`、`LeaseExpired`、`LeaseRevoked` 等 |
+| 资源异常 | `purser` | `PoolEmpty`、`PoolExhausted`、`QuotaExceeded`、`NoSuitableResource`、`LeaseLost`、`LeaseExpired`、`LeaseRevoked`、`LeaseLimitReached` 等 |
 
 pcrawl 侧的约定：
 
-- `start_resources(*, mode)` 返回 `EmbeddedPurser` / `ProcessPurser` / `SyncProcessPurser` / `None`，引擎负责校验、启动与关闭；
-- worker 内通过 `ctx.purser.pool(name)`（即 purser 的 `get_pool` 别名）访问池，直接用原生的 `acquire()` / `upsert()` 等方法；租约生命周期（`mark_used` / `renew` / `release` / `ban`）都在租约本身上完成，异步钩子里 `await`、同步钩子里直接调用；
+- `start_resources(*, mode)` 返回的门面必须匹配 (语法, 模式) 矩阵，否则引擎抛 `ConfigError`；无资源需求返回 `None`；
+- 异步门面（`Purser` / `ThreadPurser` / `ProcessPurser`）用 `await purser.get_pool(name)` 取池，阻塞门面（`SyncPurser` / `SyncThreadPurser` / `SyncProcessPurser`）用 `purser.pool(name)`；
+- 租约生命周期（`mark_used` / `renew` / `release` / `ban`）都在租约本身上完成，与所属钩子同范式：异步钩子全部 `await`，同步钩子全部直接调用；
 - 需要框架代管的租约放入 `ctx.session.leases`，会话结束时自动 `release`；
 - 引擎识别 purser 的“无资源”异常做打开会话重试，识别“租约丢失”异常做会话重建；不转换异常类型。
 
@@ -194,7 +202,7 @@ pcrawl 侧的约定：
 | `leases` / `user` | 池名 → 租约；会话本地状态 |
 | `cookies` | 会话级 `CookieJar`；由下载器读写，随会话销毁而丢弃 |
 | `await release_all(*, outcome=None)` | 释放全部租约；单个失败只记日志 |
-| `await invalidate(outcome)` | 标记会话失效，当前条目收尾后重建 |
+| `invalidate(outcome)` | 标记会话失效，当前条目收尾后重建 |
 | `invalidated` / `outcome` | 失效标记与回收原因 |
 
 ## 队列
@@ -202,14 +210,14 @@ pcrawl 侧的约定：
 | 类 | 用途 |
 | --- | --- |
 | `TaskQueue` / `RequestQueue` | 抽象接口：`open` / `close` / `put` / `claim` / `ack` / `nack` / `heartbeat` / `size` |
-| `MemoryTaskQueue(poll_interval=0.05, order="fifo")` | 进程内任务队列 |
+| `MemoryTaskQueue(poll_interval=0.05, order="fifo", dedup_ttl=0.0, dedup_capacity=1_000_000)` | 进程内任务队列，`dedup_ttl > 0` 时启用 Task 指纹去重 |
 | `MemoryRequestQueue(poll_interval=0.05, order="fifo", dedup_ttl=86400.0, dedup_capacity=1_000_000)` | 进程内请求队列，带指纹去重 |
-| `SharedMemoryTaskQueue(tasks, lock, *, order="fifo", ...)` | `multiprocessing.Manager` 共享任务队列，`process` 模式使用 |
+| `SharedMemoryTaskQueue(tasks, lock, *, order="fifo", dedup=None, dedup_ttl=0.0, ...)` | `multiprocessing.Manager` 共享任务队列，`process` 模式使用；`dedup` 为共享指纹表 |
 | `SharedMemoryRequestQueue(requests, lock, dedup, *, order="fifo", ...)` | Manager 共享请求队列，指纹表同样由 `Manager` 保存 |
 
 | 方法 | 说明 |
 | --- | --- |
-| `put(task)` | 任务入队，无返回值 |
+| `put(task)` | 任务入队；返回 `False` 表示被 Task 指纹去重过滤 |
 | `put(request, *, skip_dedup=False)` | 请求入队；返回 `False` 表示被指纹去重过滤 |
 | `claim(routes=None, timeout=0.0)` | 领取一条或返回 `None`；`timeout=0` 为非阻塞 |
 | `ack(item)` | 处理完成，移出在途表 |
@@ -224,6 +232,8 @@ pcrawl 侧的约定：
 `request_high_watermark > 0` 时，生产新请求前若就绪条目达到高水位，worker 会暂停生产；每次暂停都会观察 `claimed_count()`，若一个轮询周期内没有新的领取（说明没有兄弟 worker 在腾空间）就恢复生产，避免所有 worker 同时生产导致队列无人消费的死锁。单 worker 模式生产者即消费者，该阀门自动跳过。
 
 请求去重由 `REQUEST_DEDUP_TTL`（默认 `86400.0` 秒，`<= 0` 表示不按时间过期）与 `REQUEST_DEDUP_CAPACITY`（默认 `1_000_000`，`0` 表示不限制）控制；容量超限时先清理过期指纹，再按插入顺序淘汰最旧指纹。
+
+Task 去重由 `TASK_DEDUP_TTL`（默认 `0.0`，关闭）与 `TASK_DEDUP_CAPACITY`（默认 `1_000_000`）控制，指纹为 `route + 规范化 payload`；被过滤的任务计 `task_filtered`。
 
 `SharedMemory*` 通常不必手动构造：`CrawlerEngine` 在 `process` 模式下自行用 `Manager` 对象创建它们，传入自定义实现时需要保持上述方法签名。
 
@@ -259,7 +269,7 @@ def is_exporter(component: object) -> bool:
 
 ### `SignalManager`
 
-`connect(signal, handler)` / `disconnect(signal, handler)` / `send(signal, **kwargs)`。处理器可同步或异步，异常只记日志、不影响采集。信号常量与触发时机见下表，计数器语义见 [信号与统计](../guides/observability.md)。
+`connect(signal, handler)` / `disconnect(signal, handler)` / `send(signal, **kwargs)`。处理器语法必须与蜘蛛一致（`Spider` 用 `async def`，`SyncSpider` 用 `def`），交叉使用会抛 `SyntaxMismatch`；其他异常只记日志、不影响采集。信号常量与触发时机见下表，计数器语义见 [信号与统计](../guides/observability.md)。
 
 | 信号常量 | 触发时机 | `send` 关键字参数 |
 | --- | --- | --- |
@@ -282,7 +292,7 @@ def is_exporter(component: object) -> bool:
 - `*_FAILED` 在每次失败尝试时触发（包括之后会重试的失败），终态用 `*_DROPPED` 与 `*_retried` / `*_dropped` 计数区分；
 - `REQUEST_FAILED` 的 `response` 只在有响应时非 `None`；`REQUEST_DROPPED` 的 `failure` 是 `RequestFailure`。
 
-**各模式的可见性**：`inline` / `async` 的多个 worker 与 `thread` 的所有 worker 共用引擎的 `SignalManager`，父进程里 `connect` 的处理器都能收到事件。`process` 模式下每个子进程自建 `SignalManager`，`WORKER_*`、`SESSION_*`、`TASK_*`、`REQUEST_*`、`ITEM_SCRAPED` 只在子进程内触发——需要在父进程观测时，用 `StatsExporter` 或让子进程自己转发；父进程只负责 `SPIDER_OPENED` / `SPIDER_CLOSED`。
+**各模式的可见性**：`inline` 的多个 worker 与 `thread` 的所有 worker 共用引擎的 `SignalManager`，父进程里 `connect` 的处理器都能收到事件。`process` 模式下每个子进程自建 `SignalManager`，`WORKER_*`、`SESSION_*`、`TASK_*`、`REQUEST_*`、`ITEM_SCRAPED` 只在子进程内触发——需要在父进程观测时，用 `StatsExporter` 或让子进程自己转发；父进程只负责 `SPIDER_OPENED` / `SPIDER_CLOSED`。
 
 ### `StatsExporter`
 
@@ -301,7 +311,7 @@ class JsonlStatsExporter:
         self.path = path
 
     async def export(self, stats):
-        """stats 是 Stats.snapshot() 的全量字典；同步实现直接返回即可。"""
+        """stats 是 Stats.snapshot() 的全量字典；异步 Spider 写成 async def，SyncSpider 写成 def。"""
         with open(self.path, "w", encoding="utf-8") as handle:
             handle.write(repr(stats))
 

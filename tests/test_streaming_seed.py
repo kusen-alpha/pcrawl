@@ -6,7 +6,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from pcrawl import (
-    ConfigError,
     CrawlerEngine,
     Item,
     Request,
@@ -61,43 +60,50 @@ def _fast_settings(**extra) -> Settings:
     return Settings(**values)
 
 
-class _CustomTasksSpider(Spider):
-    name = "custom-tasks"
-
-    def start_tasks(self):
-        yield Task(payload={})
-
-    def start_requests(self):
-        yield Item(ok=True)
-
-
-def test_zero_argument_start_requests_rejects_custom_start_tasks():
-    with pytest.raises(ConfigError, match="custom start_tasks"):
-        CrawlerEngine(_CustomTasksSpider, _fast_settings())
-
-
-def test_zero_argument_start_requests_replaces_start_urls():
+def test_custom_start_tasks_take_precedence_over_start_urls():
     with _CountServer() as server:
 
         class SeedOnceSpider(Spider):
             name = "seed-once"
             start_urls = (server.base_url + "/a", server.base_url + "/b")
 
-            def start_requests(self):
-                yield Request(server.base_url + "/only", callback="parse")
+            async def start_tasks(self):
+                yield Task(payload={"url": server.base_url + "/only"})
 
-            def parse(self, response):
+            async def start_requests(self, task, ctx):
+                yield Request(task.payload["url"], callback="parse")
+
+            async def parse(self, response):
                 yield Item(url=response.url)
 
         stats = CrawlerEngine(SeedOnceSpider, _fast_settings()).run()
 
     assert server.requests == 1
     assert stats["item_scraped"] == 1
+    assert stats["task_received"] == 1
     assert stats["request_received"] == 1
+
+
+def test_each_start_requests_call_receives_its_own_task():
+    class TwoTasksSpider(Spider):
+        name = "two-tasks"
+
+        async def start_tasks(self):
+            yield Task(payload={"index": 0})
+            yield Task(payload={"index": 1})
+
+        async def start_requests(self, task, ctx):
+            assert ctx is not None
+            yield Item(index=task.payload["index"])
+
+    stats = CrawlerEngine(TwoTasksSpider, _fast_settings()).run()
+    assert stats["task_received"] == 2
+    assert stats["item_scraped"] == 2
 
 
 def test_streaming_seed_feeds_workers_before_start_tasks_finishes():
     events: list[str] = []
+    import asyncio
 
     class StreamingSpider(Spider):
         name = "streaming-seed"
@@ -105,13 +111,11 @@ def test_streaming_seed_feeds_workers_before_start_tasks_finishes():
         async def start_tasks(self):
             events.append("seed-1")
             yield Task(payload={"index": 0})
-            import asyncio
-
             await asyncio.sleep(0.3)
             events.append("seed-2")
             yield Task(payload={"index": 1})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             events.append(f"run-{task.payload['index']}")
             yield Item(index=task.payload["index"])
 
@@ -127,11 +131,11 @@ def test_streaming_seed_applies_backpressure_without_losing_tasks():
         name = "bulk-seed"
         count = 60
 
-        def start_tasks(self):
+        async def start_tasks(self):
             for index in range(self.count):
                 yield Task(payload={"index": index})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Item(index=task.payload["index"])
 
     stats = CrawlerEngine(
@@ -148,11 +152,11 @@ def test_start_tasks_error_surfaces_from_run():
     class BrokenSeedSpider(Spider):
         name = "broken-seed"
 
-        def start_tasks(self):
+        async def start_tasks(self):
             yield Task(payload={})
             raise RuntimeError("seed boom")
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Item(ok=True)
 
     with pytest.raises(RuntimeError, match="seed boom"):

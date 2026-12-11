@@ -110,13 +110,13 @@ engine = CrawlerEngine(
 要点：
 
 - 条目可以是 import path、类或实例；类优先调用 `from_settings(settings)`，否则无参构造；
-- `export(stats)` 接收 `Stats.snapshot()` 的副本，同步或异步实现都可以；
+- `export(stats)` 接收 `Stats.snapshot()` 的副本；实现必须与蜘蛛语法一致（`Spider` 用 `async def`，`SyncSpider` 用 `def`），否则启动时抛 `SyntaxMismatch`；
 - 单个 exporter 抛异常只记日志，不影响其他 exporter 与采集；
 - 需要 Prometheus 之类的接入时，在 exporter 里把 `pool.*` / `domain.*` 映射为 gauge 与 counter 即可。
 
 ## 信号
 
-信号处理器按连接顺序执行，支持同步或异步函数。处理器异常只记录日志，不会中断采集：
+信号处理器按连接顺序执行，必须与蜘蛛语法一致（`Spider` 用 `async def`，`SyncSpider` 用 `def`）。普通处理器异常只记录日志，不会中断采集；语法不符抛 `SyntaxMismatch` 并终止运行：
 
 ```python
 from pcrawl import (
@@ -134,27 +134,27 @@ from pcrawl import (
 engine = CrawlerEngine(MySpider)
 
 
-def on_open(spider):
+async def on_open(spider):
     print("opened", spider.name)
 
 
-def on_item(item, worker_id):
+async def on_item(item, worker_id):
     print(worker_id, item.get("url"))
 
 
-def on_task_failed(task, exception, worker_id):
+async def on_task_failed(task, exception, worker_id):
     print("task failed", task.id, type(exception).__name__)
 
 
-def on_task_dropped(task, exception, worker_id):
+async def on_task_dropped(task, exception, worker_id):
     print("task dropped", task.id, type(exception).__name__)
 
 
-def on_request_failed(request, exception, response, worker_id):
+async def on_request_failed(request, exception, response, worker_id):
     print("request failed", request.url, response.status if response else exception)
 
 
-def on_request_dropped(request, failure, worker_id):
+async def on_request_dropped(request, failure, worker_id):
     print("request dropped", request.url, failure)
 
 

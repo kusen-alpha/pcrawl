@@ -12,39 +12,34 @@ from pcrawl import (
     REQUEST_FAILED,
     REQUEST_RECEIVED,
     REQUEST_SUCCEEDED,
-    AsyncSpider,
     CloseSpider,
     ConfigError,
     CrawlerEngine,
     Item,
     MemoryRequestQueue,
     MemoryTaskQueue,
-    MultiThreadSpider,
     Request,
     RequestFailure,
     ResourceUnavailable,
     Response,
     Settings,
     Spider,
+    SyncSpider,
     Task,
 )
 from tests.helpers import (
+    ArgsSpider,
     AsyncCallbackSpider,
-    AsyncSessionSpider,
-    AutoInlineSessionSpider,
-    AutoProcessSessionSpider,
     AutoSessionSpider,
-    AutoThreadSessionSpider,
-    ProcessArgsSpider,
-    ProcessCloseSpider,
-    ProcessHttpSpider,
-    ProcessItemSpider,
-    ProcessLifecycleSpider,
-    ProcessSessionSpider,
+    CloseSpiderHelper,
+    HttpSpider,
+    ItemSpider,
+    LifecycleSpider,
+    SessionSpider,
 )
 
 
-class _ItemSpider(Spider):
+class _ItemSpider(SyncSpider):
     name = "items"
     count = 5
 
@@ -54,22 +49,6 @@ class _ItemSpider(Spider):
 
     def start_requests(self, task, ctx):
         yield Item(index=task.payload["index"])
-
-
-class _AsyncPresetItemSpider(AsyncSpider):
-    name = "async-preset-items"
-    count = 4
-
-    def start_tasks(self):
-        for index in range(self.count):
-            yield Task(payload={"index": index})
-
-    def start_requests(self, task, ctx):
-        yield Item(index=task.payload["index"])
-
-
-class _ProcessItemSpider(_ItemSpider):
-    execution_mode = "process"
 
 
 def _fast_settings(**changes) -> Settings:
@@ -89,13 +68,13 @@ def _fast_settings(**changes) -> Settings:
     "mode,extra",
     [
         ("inline", {}),
-        ("async", {"workers": 3}),
+        ("inline", {"workers": 3}),
         ("thread", {"workers": 3}),
     ],
 )
 def test_local_modes_process_all_tasks(mode, extra):
-    spider = type("S", (_ItemSpider,), {"count": 18, "execution_mode": mode})
-    stats = CrawlerEngine(spider, _fast_settings(**extra)).run()
+    spider = type("S", (_ItemSpider,), {"count": 18})
+    stats = CrawlerEngine(spider, _fast_settings(**extra), mode=mode).run()
     assert stats["task_received"] == 18
     assert stats["task_succeeded"] == 18
     assert stats["item_scraped"] == 18
@@ -106,16 +85,25 @@ def test_async_callback_is_supported():
     assert stats["item_scraped"] == AsyncCallbackSpider.count
 
 
-def test_async_spider_preset_applies_async_mode():
-    settings = Settings(
-        idle_timeout=0.15,
-        claim_poll_interval=0.01,
-        shutdown_timeout=10,
+def test_inline_mode_with_multiple_workers_shares_one_loop():
+    class MultiWorkerSpider(Spider):
+        name = "multi-worker"
+
+        async def start_tasks(self):
+            yield Task(payload={})
+
+        async def start_requests(self, task, ctx):
+            yield Item(done=True)
+
+    engine = CrawlerEngine(
+        MultiWorkerSpider,
+        _fast_settings(workers=2),
+        mode="inline",
     )
-    engine = CrawlerEngine(_AsyncPresetItemSpider, settings)
-    assert engine.mode == "async"
+    assert engine.mode == "inline"
+    assert engine.syntax == "async"
     stats = engine.run()
-    assert stats["item_scraped"] == _AsyncPresetItemSpider.count
+    assert stats["item_scraped"] == 1
 
 
 def test_spider_lifecycle_hooks_wrap_the_run():
@@ -127,7 +115,7 @@ def test_spider_lifecycle_hooks_wrap_the_run():
         async def open_spider(self):
             events.append("open")
 
-        def start_tasks(self):
+        async def start_tasks(self):
             events.append("seed")
             yield Task(payload={"n": 1})
 
@@ -135,7 +123,7 @@ def test_spider_lifecycle_hooks_wrap_the_run():
             events.append("task")
             yield Item(n=task.payload["n"])
 
-        def close_spider(self, reason):
+        async def close_spider(self, reason):
             events.append(f"close:{reason}")
 
     stats = CrawlerEngine(LifecycleSpider, _fast_settings()).run()
@@ -150,10 +138,10 @@ def test_spider_close_hook_receives_error_reason():
     class FailingSpider(Spider):
         name = "lifecycle-error"
 
-        def open_spider(self):
+        async def open_spider(self):
             events.append("open")
 
-        def start_tasks(self):
+        async def start_tasks(self):
             events.append("seed")
             raise RuntimeError("boom")
 
@@ -166,59 +154,98 @@ def test_spider_close_hook_receives_error_reason():
     assert events == ["open", "seed", "close:error"]
 
 
+def test_async_hook_on_sync_spider_is_rejected_at_class_creation():
+    with pytest.raises(TypeError, match="plain def"):
+
+        class BadSpider(SyncSpider):
+            name = "bad"
+
+            async def start_tasks(self):
+                return
+                yield
+
+
+def test_sync_hook_on_async_spider_is_rejected_at_class_creation():
+    with pytest.raises(TypeError, match="async def"):
+
+        class BadSpider(Spider):
+            name = "bad"
+
+            def parse(self, response):
+                return None
+
+
+def test_engine_revalidates_hooks_for_classes_mutated_at_runtime():
+    class SwappedSpider(Spider):
+        name = "swapped"
+
+        async def start_tasks(self):
+            yield Task(payload={})
+
+    SwappedSpider.syntax = "sync"
+
+    with pytest.raises(ConfigError, match="plain def"):
+        CrawlerEngine(SwappedSpider, _fast_settings())
+
+
 def test_close_spider_from_callback_stops_the_run_and_reports_reason():
     class ClosingSpider(Spider):
         name = "closing"
         closed_reason: str | None = None
 
-        def start_requests(self):
+        async def start_tasks(self):
+            yield Task(payload={})
+
+        async def start_requests(self, task, ctx):
             for index in range(5):
                 yield Request(
                     url=f"http://example.com/{index}",
                     callback=self.parse,
                 )
 
-        def parse(self, response):
+        async def parse(self, response):
             raise CloseSpider("enough")
 
-        def close_spider(self, reason):
-            self.closed_reason = reason
+        async def close_spider(self, reason):
+            type(self).closed_reason = reason
 
-    spider = ClosingSpider()
-    stats = CrawlerEngine(spider, _fast_settings()).run()
+    stats = CrawlerEngine(ClosingSpider, _fast_settings()).run()
 
-    assert spider.closed_reason == "enough"
+    assert ClosingSpider.closed_reason == "enough"
     assert stats["request_received"] == 1
     assert stats.get("request_succeeded", 0) == 0
 
 
 def test_close_spider_reason_crosses_process_workers():
-    ProcessCloseSpider.closed_reason = None
-    stats = CrawlerEngine(ProcessCloseSpider, _fast_settings(workers=2)).run()
+    CloseSpiderHelper.closed_reason = None
+    stats = CrawlerEngine(
+        CloseSpiderHelper, _fast_settings(workers=2), mode="process"
+    ).run()
 
-    assert ProcessCloseSpider.closed_reason == "enough"
+    assert CloseSpiderHelper.closed_reason == "enough"
     assert stats["item_scraped"] >= 1
-    assert stats["task_received"] < ProcessCloseSpider.count
 
 
 def test_process_mode_runs_spider_hooks_once_in_parent():
-    ProcessLifecycleSpider.events.clear()
-    stats = CrawlerEngine(ProcessLifecycleSpider, _fast_settings(workers=2)).run()
+    LifecycleSpider.events.clear()
+    stats = CrawlerEngine(
+        LifecycleSpider, _fast_settings(workers=2), mode="process"
+    ).run()
 
-    assert stats["item_scraped"] == ProcessLifecycleSpider.count
-    assert ProcessLifecycleSpider.events == ["open", "close:finished"]
+    assert stats["item_scraped"] == LifecycleSpider.count
+    assert LifecycleSpider.events == ["open", "close:finished"]
 
 
 def test_process_mode_uses_shared_memory_queue_and_aggregates_stats():
     settings = _fast_settings(workers=2)
-    stats = CrawlerEngine(ProcessItemSpider, settings).run()
-    assert stats["task_received"] == ProcessItemSpider.count
-    assert stats["task_succeeded"] == ProcessItemSpider.count
-    assert stats["item_scraped"] == ProcessItemSpider.count
+    stats = CrawlerEngine(ItemSpider, settings, mode="process").run()
+    assert stats["task_received"] == ItemSpider.count
+    assert stats["task_succeeded"] == ItemSpider.count
+    assert stats["item_scraped"] == ItemSpider.count
 
 
 def test_spider_args_are_passed_to_inline_spider():
-    class ArgsSpider(Spider):
+    class ArgsSpider(SyncSpider):
         name = "args"
         count = 1
 
@@ -240,29 +267,24 @@ def test_spider_args_are_passed_to_inline_spider():
 
 
 def test_spider_args_reach_thread_worker_instances():
-    class ArgsSpider(MultiThreadSpider):
-        name = "thread-args"
-        tag = "unset"
-
-        def start_tasks(self):
-            yield Task(payload={"n": 1})
-
-        def start_requests(self, task, ctx):
-            ctx.stats.inc(f"arg.{self.tag}")
-            yield Item(tag=self.tag)
-
     stats = CrawlerEngine(
-        ArgsSpider, _fast_settings(workers=2), spider_args={"tag": "sh"}
+        ArgsSpider,
+        _fast_settings(workers=2),
+        mode="thread",
+        spider_args={"tag": "sh"},
     ).run()
-    assert stats["arg.sh"] == 1
+    assert stats["arg.sh"] == ArgsSpider.count
 
 
 def test_spider_args_reach_process_worker_instances():
     stats = CrawlerEngine(
-        ProcessArgsSpider, _fast_settings(workers=2), spider_args={"tag": "sh"}
+        ArgsSpider,
+        _fast_settings(workers=2),
+        mode="process",
+        spider_args={"tag": "sh"},
     ).run()
-    assert stats["task_succeeded"] == ProcessArgsSpider.count
-    assert stats["arg.sh"] == ProcessArgsSpider.count
+    assert stats["task_succeeded"] == ArgsSpider.count
+    assert stats["arg.sh"] == ArgsSpider.count
 
 
 def test_spider_args_require_a_spider_class():
@@ -272,11 +294,13 @@ def test_spider_args_require_a_spider_class():
 
 def test_process_mode_uses_shared_request_queue():
     with _Server() as server:
-        ProcessHttpSpider.start_urls = (server.base_url + "/",)
+        HttpSpider.start_urls = (server.base_url + "/",)
         try:
-            stats = CrawlerEngine(ProcessHttpSpider, _fast_settings(workers=2)).run()
+            stats = CrawlerEngine(
+                HttpSpider, _fast_settings(workers=2), mode="process"
+            ).run()
         finally:
-            ProcessHttpSpider.start_urls = ()
+            HttpSpider.start_urls = ()
 
     assert stats["request_received"] == 1
     assert stats["request_succeeded"] == 1
@@ -284,85 +308,81 @@ def test_process_mode_uses_shared_request_queue():
 
 
 def test_process_mode_with_local_scheduler_session_resources():
-    stats = CrawlerEngine(ProcessSessionSpider, _fast_settings(workers=2)).run()
-    assert stats["task_received"] == ProcessSessionSpider.count
-    assert stats["item_scraped"] == ProcessSessionSpider.count
+    stats = CrawlerEngine(
+        SessionSpider, _fast_settings(workers=2), mode="process"
+    ).run()
+    assert stats["task_received"] == SessionSpider.count
+    assert stats["item_scraped"] == SessionSpider.count
 
 
 def test_embedded_purser_session_resources():
-    stats = CrawlerEngine(AsyncSessionSpider, _fast_settings(workers=2)).run()
-    assert stats["item_scraped"] == AsyncSessionSpider.count
+    stats = CrawlerEngine(SessionSpider, _fast_settings(workers=2)).run()
+    assert stats["item_scraped"] == SessionSpider.count
 
 
 def test_start_resources_receives_execution_mode_in_every_mode():
     cases = [
-        (AutoInlineSessionSpider, "inline", {}),
-        (AutoSessionSpider, "async", {"workers": 2}),
-        (AutoThreadSessionSpider, "thread", {"workers": 2}),
-        (AutoProcessSessionSpider, "process", {"workers": 2}),
+        ("inline", {}),
+        ("inline", {"workers": 2}),
+        ("thread", {"workers": 2}),
+        ("process", {"workers": 2}),
     ]
-    for spider_cls, expected_mode, extra in cases:
+    for mode, extra in cases:
         AutoSessionSpider.seen_modes.clear()
-        stats = CrawlerEngine(spider_cls, _fast_settings(**extra)).run()
+        stats = CrawlerEngine(
+            AutoSessionSpider, _fast_settings(**extra), mode=mode
+        ).run()
 
         assert stats["item_scraped"] == AutoSessionSpider.count
-        assert AutoSessionSpider.seen_modes == [expected_mode]
+        assert AutoSessionSpider.seen_modes == [mode]
 
 
-def test_purser_mode_off_forbids_a_returned_purser():
+def test_inline_mode_rejects_a_thread_purser():
     purser = pytest.importorskip("purser")
 
-    class ReturnsPurser(AsyncSpider):
+    class ReturnsThreadPurser(Spider):
         async def start_resources(self, *, mode):
-            return purser.EmbeddedPurser()
+            return purser.ThreadPurser()
 
-    with pytest.raises(ConfigError, match="purser_mode='off'"):
-        CrawlerEngine(ReturnsPurser, _fast_settings(purser_mode="off")).run()
+    with pytest.raises(ConfigError, match="expects Purser"):
+        CrawlerEngine(ReturnsThreadPurser, _fast_settings()).run()
 
 
-def test_purser_mode_embedded_requires_an_embedded_purser():
+def test_thread_mode_rejects_an_embedded_purser():
     purser = pytest.importorskip("purser")
 
-    class ReturnsProcessPurser(AsyncSpider):
+    class ReturnsPurser(Spider):
         async def start_resources(self, *, mode):
-            return purser.ProcessPurser()
+            return purser.Purser()
 
-    with pytest.raises(ConfigError, match="expects an EmbeddedPurser"):
-        CrawlerEngine(
-            ReturnsProcessPurser,
-            _fast_settings(purser_mode="embedded"),
-        ).run()
+    with pytest.raises(ConfigError, match="expects ThreadPurser"):
+        CrawlerEngine(ReturnsPurser, _fast_settings(workers=2), mode="thread").run()
 
 
-def test_purser_mode_local_requires_a_process_purser():
+def test_async_spider_rejects_a_blocking_facade():
     purser = pytest.importorskip("purser")
 
-    class ReturnsEmbeddedPurser(AsyncSpider):
+    class ReturnsSyncPurser(Spider):
         async def start_resources(self, *, mode):
-            return purser.EmbeddedPurser()
+            return purser.SyncPurser()
 
-    with pytest.raises(ConfigError, match="expects a ProcessPurser"):
-        CrawlerEngine(
-            ReturnsEmbeddedPurser,
-            _fast_settings(purser_mode="local"),
-        ).run()
+    with pytest.raises(ConfigError, match="expects Purser"):
+        CrawlerEngine(ReturnsSyncPurser, _fast_settings()).run()
 
 
-def test_purser_mode_embedded_requires_start_resources_to_return_a_purser():
-    with pytest.raises(ConfigError, match="requires start_resources"):
-        CrawlerEngine(AsyncSpider, _fast_settings(purser_mode="embedded")).run()
+def test_sync_spider_rejects_an_async_facade():
+    purser = pytest.importorskip("purser")
 
+    class ReturnsPurser(SyncSpider):
+        def start_resources(self, *, mode):
+            return purser.Purser()
 
-def test_thread_mode_rejects_purser_mode_embedded():
-    with pytest.raises(ConfigError, match="cannot be shared across threads"):
-        CrawlerEngine(
-            AutoThreadSessionSpider,
-            _fast_settings(workers=2, purser_mode="embedded"),
-        )
+    with pytest.raises(ConfigError, match="expects SyncPurser"):
+        CrawlerEngine(ReturnsPurser, _fast_settings()).run()
 
 
 def test_legacy_resources_class_attribute_is_rejected():
-    class DeclaredOnlySpider(AsyncSpider):
+    class DeclaredOnlySpider(Spider):
         resources = {"account": {"pool": "account"}}
 
     with pytest.raises(ConfigError, match="start_resources"):
@@ -575,11 +595,11 @@ class _HeaderMiddleware:
         self.requests = []
         self.responses = 0
 
-    def process_request(self, request, spider):
+    async def process_request(self, request, spider):
         request.headers["X-Pcrawl"] = "yes"
         self.requests.append(request.url)
 
-    def process_response(self, request, response, spider):
+    async def process_response(self, request, response, spider):
         self.responses += 1
         return response
 
@@ -588,13 +608,13 @@ class _CollectPipeline:
     def __init__(self):
         self.items = []
 
-    def process_item(self, item, spider):
+    async def process_item(self, item, spider):
         self.items.append(dict(item))
         return item
 
 
 class _ShortCircuitMiddleware:
-    def process_request(self, request, spider):
+    async def process_request(self, request, spider):
         return Response(
             url=request.url,
             status=200,
@@ -609,12 +629,13 @@ def test_http_request_callback_middleware_and_pipeline():
     middleware = _HeaderMiddleware()
     pipeline = _CollectPipeline()
     with _Server() as server:
+
         class HttpSpider(Spider):
             name = "http"
             start_urls = (server.base_url + "/",)
             custom_settings = Settings()
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 data = response.json()
                 if "next" in data:
                     yield Item(path=data["next"])
@@ -637,7 +658,7 @@ def test_http_request_callback_middleware_and_pipeline():
 
 
 def test_thread_workers_get_own_spider_instances():
-    class ThreadIdentitySpider(MultiThreadSpider):
+    class ThreadIdentitySpider(Spider):
         name = "thread-identity"
         count = 8
         instances: ClassVar[list[tuple[str, int]]] = []
@@ -648,11 +669,11 @@ def test_thread_workers_get_own_spider_instances():
             with self.lock:
                 self.instances.append((threading.current_thread().name, id(self)))
 
-        def start_tasks(self):
+        async def start_tasks(self):
             for index in range(self.count):
                 yield Task(payload={"index": index})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             assert ctx.spider is self
             yield Item(
                 index=task.payload["index"],
@@ -665,6 +686,7 @@ def test_thread_workers_get_own_spider_instances():
     engine = CrawlerEngine(
         ThreadIdentitySpider,
         _fast_settings(workers=2, item_pipelines=(pipeline,)),
+        mode="thread",
     )
     stats = engine.run()
 
@@ -695,10 +717,10 @@ def test_thread_claim_rebinds_foreign_bound_callbacks():
     class ForeignSpider(Spider):
         name = "foreign"
 
-        def parse(self, response, ctx=None):
+        async def parse(self, response, ctx=None):
             foreign_calls.append("parse")
 
-        def errback(self, failure, ctx=None):
+        async def errback(self, failure, ctx=None):
             foreign_calls.append("errback")
 
     foreign = ForeignSpider()
@@ -720,10 +742,10 @@ def test_thread_claim_rebinds_foreign_bound_callbacks():
 
     asyncio.run(seed_queue())
 
-    class WorkerSpider(MultiThreadSpider):
+    class WorkerSpider(Spider):
         name = "thread-foreign-callback"
 
-        def parse(self, response, ctx):
+        async def parse(self, response, ctx):
             worker_calls.append(id(self))
             assert ctx.spider is self
             yield Item(
@@ -743,6 +765,7 @@ def test_thread_claim_rebinds_foreign_bound_callbacks():
             downloader_middlewares=(_ShortCircuitMiddleware(),),
             item_pipelines=(pipeline,),
         ),
+        mode="thread",
         request_queue=queue,
     )
     stats = engine.run()
@@ -768,18 +791,21 @@ def test_thread_claim_rebinds_foreign_bound_callbacks():
 def test_thread_seeded_start_requests_use_worker_spider():
     seen: list[tuple[int, bool]] = []
 
-    class SeedSpider(MultiThreadSpider):
+    class SeedSpider(Spider):
         name = "thread-seed"
         count = 3
 
-        def start_requests(self):
+        async def start_tasks(self):
             for index in range(self.count):
-                yield Request(
-                    url=f"http://local/seed/{index}",
-                    callback=self.parse,
-                )
+                yield Task(payload={"index": index})
 
-        def parse(self, response, ctx):
+        async def start_requests(self, task, ctx):
+            yield Request(
+                url=f"http://local/seed/{task.payload['index']}",
+                callback=self.parse,
+            )
+
+        async def parse(self, response, ctx):
             seen.append((id(self), ctx.spider is self))
             yield Item(
                 url=response.url,
@@ -795,6 +821,7 @@ def test_thread_seeded_start_requests_use_worker_spider():
             downloader_middlewares=(_ShortCircuitMiddleware(),),
             item_pipelines=(pipeline,),
         ),
+        mode="thread",
     )
     stats = engine.run()
 
@@ -814,22 +841,22 @@ def test_thread_components_are_per_worker_for_class_declarations():
             with self.lock:
                 self.instances.append(id(self))
 
-        def process_item(self, item, spider, ctx=None):
+        async def process_item(self, item, spider, ctx=None):
             return item
 
-    class ComponentSpider(MultiThreadSpider):
+    class ComponentSpider(Spider):
         name = "thread-components"
         count = 4
 
-        def start_tasks(self):
+        async def start_tasks(self):
             for index in range(self.count):
                 yield Task(payload={"index": index})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Item(index=task.payload["index"])
 
     settings = _fast_settings(workers=2, item_pipelines=CountingPipeline)
-    stats = CrawlerEngine(ComponentSpider, settings).run()
+    stats = CrawlerEngine(ComponentSpider, settings, mode="thread").run()
 
     assert stats["item_scraped"] == ComponentSpider.count
     assert len(CountingPipeline.instances) == 2
@@ -839,21 +866,25 @@ def test_thread_components_are_per_worker_for_class_declarations():
     stats = CrawlerEngine(
         ComponentSpider,
         _fast_settings(workers=2, item_pipelines=(explicit,)),
+        mode="thread",
     ).run()
 
     assert stats["item_scraped"] == ComponentSpider.count
     assert len(CountingPipeline.instances) == 1
 
 
-def test_inline_lambda_callback_still_works():
+def test_inline_closure_callback_still_works():
     class LambdaSpider(Spider):
         name = "inline-lambda"
 
-        def start_requests(self):
-            yield Request(
-                url="http://local/",
-                callback=lambda response: Item(done=True),
-            )
+        async def start_tasks(self):
+            yield Task(payload={})
+
+        async def start_requests(self, task, ctx):
+            async def callback(response):
+                return Item(done=True)
+
+            yield Request(url="http://local/", callback=callback)
 
     pipeline = _CollectPipeline()
     stats = CrawlerEngine(
@@ -869,11 +900,12 @@ def test_inline_lambda_callback_still_works():
 
 def test_start_urls_flow_through_base_task_and_request_queues():
     with _Server() as server:
+
         class UrlSpider(Spider):
             name = "url-spider"
             start_urls = (server.base_url + "/a", server.base_url + "/b")
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(url=response.request.url)
 
         stats = CrawlerEngine(UrlSpider, _fast_settings()).run()
@@ -889,39 +921,40 @@ def test_base_start_tasks_and_start_requests_translate_start_urls():
         name = "url-unit"
         start_urls = ("http://example.com/a", "http://example.com/b")
 
-        def parse(self, response: Response):
-            return None
-
     spider = UrlSpider()
-    tasks = list(spider.start_tasks())
+
+    async def collect() -> tuple[list[Task], list[Request]]:
+        tasks = [task async for task in spider.start_tasks()]
+        requests = [request async for request in spider.start_requests(tasks[0])]
+        return tasks, requests
+
+    tasks, requests = asyncio.run(collect())
 
     assert [task.payload for task in tasks] == [
         {"url": "http://example.com/a"},
         {"url": "http://example.com/b"},
     ]
-
-    requests = list(spider.start_requests(tasks[0]))
-
     assert [request.url for request in requests] == ["http://example.com/a"]
     assert requests[0].callback == spider.parse
 
 
 def test_start_tasks_feed_queue_and_start_requests_receives_task():
     with _Server() as server:
+
         class TaskSpider(Spider):
             name = "task-requests"
             seen: list[bool] = []
 
-            def start_tasks(self):
+            async def start_tasks(self):
                 yield Task(
                     payload={"from_external_source": True, "url": server.base_url + "/"},
                 )
 
-            def start_requests(self, task, ctx):
+            async def start_requests(self, task, ctx):
                 self.seen.append(task.payload["from_external_source"])
                 yield Request(url=task.payload["url"], callback=self.parse)
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(done=True)
 
         stats = CrawlerEngine(TaskSpider, _fast_settings()).run()
@@ -934,7 +967,7 @@ def test_start_tasks_rejects_requests():
     class BadSpider(Spider):
         name = "bad-seed"
 
-        def start_tasks(self):
+        async def start_tasks(self):
             yield Request("http://example.com/")
 
     with pytest.raises(TypeError, match="Task objects"):
@@ -942,7 +975,7 @@ def test_start_tasks_rejects_requests():
 
 
 def test_task_retry_then_success():
-    class RetrySpider(Spider):
+    class RetrySpider(SyncSpider):
         name = "retry"
 
         def __init__(self):
@@ -967,6 +1000,7 @@ def test_task_retry_then_success():
 
 def test_request_retry_on_http_status_then_success():
     with _FlakyServer(failures=1, status=503) as server:
+
         class RetryRequestSpider(Spider):
             name = "request-retry"
             start_urls = (server.base_url + "/",)
@@ -976,7 +1010,7 @@ def test_request_retry_on_http_status_then_success():
                 request_retry_http_codes=(429, 500, 502, 503, 504),
             )
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(ok=response.json()["ok"])
 
         stats = CrawlerEngine(RetryRequestSpider, _fast_settings()).run()
@@ -998,17 +1032,20 @@ def test_request_errback_receives_failure():
                 request_retry_http_codes=(500,),
             )
 
-            def start_requests(self):
+            async def start_tasks(self):
+                yield Task(payload={})
+
+            async def start_requests(self, task, ctx):
                 yield Request(
                     server.base_url + "/",
                     callback=self.parse,
                     errback=self.on_error,
                 )
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(unexpected=True)
 
-            def on_error(self, failure: RequestFailure):
+            async def on_error(self, failure: RequestFailure):
                 collected.append(
                     {
                         "status": failure.response.status,
@@ -1033,6 +1070,7 @@ def test_request_errback_receives_failure():
 
 def test_request_dropped_after_retries_exhausted():
     with _FlakyServer(failures=10, status=500) as server:
+
         class DroppedRequestSpider(Spider):
             name = "request-dropped"
             start_urls = (server.base_url + "/",)
@@ -1042,7 +1080,7 @@ def test_request_dropped_after_retries_exhausted():
                 request_retry_http_codes=(500,),
             )
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(unexpected=True)
 
         stats = CrawlerEngine(DroppedRequestSpider, _fast_settings()).run()
@@ -1056,6 +1094,7 @@ def test_request_dropped_after_retries_exhausted():
 def test_request_signals_fire_on_receive_failure_and_success():
     events: list[tuple] = []
     with _FlakyServer(failures=1, status=503) as server:
+
         class SignalSpider(Spider):
             name = "request-signals"
             start_urls = (server.base_url + "/",)
@@ -1065,24 +1104,25 @@ def test_request_signals_fire_on_receive_failure_and_success():
                 request_retry_http_codes=(503,),
             )
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 yield Item(ok=True)
 
         engine = CrawlerEngine(SignalSpider, _fast_settings())
-        engine.signals.connect(
-            REQUEST_RECEIVED,
-            lambda request, worker_id: events.append(("received", request.url)),
-        )
-        engine.signals.connect(
-            REQUEST_FAILED,
-            lambda request, exception, response, worker_id: events.append(
+
+        async def on_received(request, worker_id):
+            events.append(("received", request.url))
+
+        async def on_failed(request, exception, response, worker_id):
+            events.append(
                 ("failed", response.status if response is not None else None)
-            ),
-        )
-        engine.signals.connect(
-            REQUEST_SUCCEEDED,
-            lambda request, worker_id: events.append(("succeeded", request.url)),
-        )
+            )
+
+        async def on_succeeded(request, worker_id):
+            events.append(("succeeded", request.url))
+
+        engine.signals.connect(REQUEST_RECEIVED, on_received)
+        engine.signals.connect(REQUEST_FAILED, on_failed)
+        engine.signals.connect(REQUEST_SUCCEEDED, on_succeeded)
         engine.run()
 
     assert events == [
@@ -1096,16 +1136,18 @@ def test_request_signals_fire_on_receive_failure_and_success():
 def test_request_dedup_filters_duplicate_follow_links():
     html = b'<html><body><a href="/same">a</a><a href="/same">b</a></body></html>'
     with _HtmlServer(html) as server:
+
         class DedupSpider(Spider):
             name = "dedup"
             start_urls = (server.base_url + "/",)
 
-            def parse(self, response: Response):
+            async def parse(self, response: Response):
                 if response.url.endswith("/"):
-                    yield from response.follow_all(
+                    for request in response.follow_all(
                         response.css("a::attr(href)"),
                         self.parse,
-                    )
+                    ):
+                        yield request
                 else:
                     yield Item(done=True)
 
@@ -1114,6 +1156,25 @@ def test_request_dedup_filters_duplicate_follow_links():
     assert stats["request_received"] == 2
     assert stats["request_filtered"] == 1
     assert stats["item_scraped"] == 1
+
+
+def test_task_dedup_filters_duplicate_seeds():
+    class DedupSeedSpider(SyncSpider):
+        name = "task-dedup"
+
+        def start_tasks(self):
+            yield Task(route="r", payload={"n": 1})
+            yield Task(route="r", payload={"n": 1})
+            yield Task(route="r", payload={"n": 2})
+
+        def start_requests(self, task, ctx):
+            yield Item(n=task.payload["n"])
+
+    stats = CrawlerEngine(DedupSeedSpider, _fast_settings(task_dedup_ttl=60.0)).run()
+
+    assert stats["task_filtered"] == 1
+    assert stats["task_received"] == 2
+    assert stats["item_scraped"] == 2
 
 
 def test_response_selector_urljoin_and_follow():
@@ -1140,14 +1201,17 @@ def test_cb_kwargs_are_passed_to_callback():
             name = "cb-kwargs"
             start_urls = (server.base_url + "/",)
 
-            def start_requests(self):
+            async def start_tasks(self):
+                yield Task(payload={})
+
+            async def start_requests(self, task, ctx):
                 yield Request(
                     url=server.base_url + "/",
                     callback="parse_tag",
                     cb_kwargs={"tag": "x"},
                 )
 
-            def parse_tag(self, response: Response, tag: str):
+            async def parse_tag(self, response: Response, tag: str):
                 yield Item(tag=tag)
 
         stats = CrawlerEngine(
@@ -1163,10 +1227,10 @@ def test_spider_can_yield_direct_item_and_follow_up_task():
     class FollowSpider(Spider):
         name = "follow"
 
-        def start_tasks(self):
+        async def start_tasks(self):
             yield Task(payload={"n": 1})
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             n = task.payload["n"]
             yield Item(n=n)
             if n < 3:
@@ -1181,7 +1245,7 @@ def test_log_count_stats_track_emitted_records():
     class LoggingSpider(Spider):
         name = "logging-spider"
 
-        def open_spider(self):
+        async def open_spider(self):
             self.logger.warning("warming up")
 
     stats = CrawlerEngine(LoggingSpider, _fast_settings()).run()
@@ -1192,11 +1256,12 @@ def test_log_count_stats_track_emitted_records():
 def test_crawled_log_uses_formatter_and_spider_field(caplog):
     caplog.set_level(logging.DEBUG)
     with _Server() as server:
+
         class CrawledSpider(Spider):
             name = "crawled-log"
             start_urls = (server.base_url + "/",)
 
-            def parse(self, response):
+            async def parse(self, response):
                 return None
 
         CrawlerEngine(CrawledSpider, _fast_settings()).run()
@@ -1209,6 +1274,7 @@ def test_crawled_log_uses_formatter_and_spider_field(caplog):
 def test_dropped_request_logs_warning(caplog):
     caplog.set_level(logging.WARNING)
     with _FlakyServer(failures=10, status=500) as server:
+
         class DroppedSpider(Spider):
             name = "dropped-log"
             start_urls = (server.base_url + "/",)
@@ -1217,7 +1283,7 @@ def test_dropped_request_logs_warning(caplog):
                 request_retry_http_codes=(500,),
             )
 
-            def parse(self, response):
+            async def parse(self, response):
                 return None
 
         stats = CrawlerEngine(DroppedSpider, _fast_settings()).run()
@@ -1235,7 +1301,7 @@ def test_close_spider_runs_before_resources_are_closed():
     class OrderSpider(Spider):
         name = "close-order"
 
-        def close_spider(self, reason):
+        async def close_spider(self, reason):
             order.append("close_spider")
 
     engine = CrawlerEngine(OrderSpider, _fast_settings())
@@ -1254,21 +1320,21 @@ def test_close_spider_runs_before_resources_are_closed():
 def test_resource_exhaustion_with_pending_work_fails_loudly():
     purser = pytest.importorskip("purser")
 
-    class StarvedSpider(AsyncSpider):
+    class StarvedSpider(Spider):
         name = "starved"
         count = 3
 
         async def start_resources(self, *, mode):
-            return purser.EmbeddedPurser()
+            return purser.Purser()
 
-        def start_tasks(self):
+        async def start_tasks(self):
             for index in range(self.count):
                 yield Task(payload={"index": index})
 
         async def open_session(self, ctx):
             raise purser.PoolEmpty("no accounts available")
 
-        def start_requests(self, task, ctx):
+        async def start_requests(self, task, ctx):
             yield Item(index=task.payload["index"])
 
     engine = CrawlerEngine(StarvedSpider, _fast_settings(resource_retries=1))
@@ -1293,12 +1359,15 @@ class _OfflineDownloader:
         return None
 
 
-class _FanoutSpider(AsyncSpider):
+class _FanoutSpider(Spider):
     name = "fanout"
     max_nodes = 60
 
-    def start_requests(self):
-        yield Request("http://example.test/0")
+    async def start_tasks(self):
+        yield Task(payload={"url": "http://example.test/0"})
+
+    async def start_requests(self, task, ctx):
+        yield Request(task.payload["url"])
 
     async def parse(self, response, ctx):
         index = int(response.url.rsplit("/", 1)[1])

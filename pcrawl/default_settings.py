@@ -10,7 +10,6 @@ from __future__ import annotations
 from typing import Any, Literal
 
 QueueOrder = Literal["fifo", "priority"]
-PurserMode = Literal["auto", "off", "embedded", "local"]
 
 
 NAME = "pcrawl"
@@ -25,6 +24,8 @@ INFLIGHT_TIMEOUT = 300.0
 TASK_MAX_RETRIES = 3
 TASK_RETRY_DELAY = 1.0
 TASK_SEED_HIGH_WATERMARK = 1000
+TASK_DEDUP_TTL = 0.0  # 0 disables task deduplication
+TASK_DEDUP_CAPACITY = 1_000_000
 REQUEST_HIGH_WATERMARK = 0
 REQUEST_MAX_RETRIES = 2
 REQUEST_RETRY_DELAY = 1.0
@@ -61,7 +62,6 @@ ITEM_PIPELINES: tuple[Any, ...] = ()
 SPIDER_MODULES: tuple[Any, ...] = ()
 NEWSPIDER_MODULE: str | None = None
 
-PURSER_MODE: PurserMode = "auto"
 RESOURCE_RETRIES = 3
 
 MP_START_METHOD = "spawn"

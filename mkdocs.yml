@@ -118,6 +118,7 @@ nav:
   - 设计与内部:
       - 概览: design/index.md
       - 整体架构: design/architecture.md
+      - 语法与执行模式: design/syntax-and-modes.md
       - 资源后端: design/resource-backends.md
       - purser 原生集成: design/purser-native-integration.md
   - 贡献:

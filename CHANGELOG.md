@@ -2,24 +2,50 @@
 
 ## 0.4.0
 
-对齐 purser 0.9 的租约范式，新增本地用量计数。
+语法与模式拆成两条正交轴，并对齐 purser 0.9 的租约范式。
 
 ### 变更（不兼容）
 
+- Spider 基类改为按语法划分：`Spider` 只写异步钩子（`async def`），新增 `SyncSpider` 写阻塞钩子（`def`）。删除 `AsyncSpider` / `MultiThreadSpider` / `MultiProcessSpider`，执行模式不再由 Spider 类决定。
+- 执行模式上移为引擎 / CLI 参数：`CrawlerEngine(..., mode="inline" | "thread" | "process")` 与 `pcrawl crawl --mode`，默认 `inline`；`Settings` 中的 `MODE` / `PCRAWL_MODE` 会报 `ConfigError`。
+- 删除 `Spider.execution_mode`、`purser_mode` 设置与 `--purser` CLI 参数。`purser_mode` 作为已移除配置键会给出迁移提示。
+- `start_tasks(ctx=None)` 成为唯一任务种子入口；删除零参数 `start_requests(self)` 一次性初始请求路径，所有初始工作都必须产出 `Task`。
+- 上下文拆成孪生类型：`SpiderContext`（`await ctx.invalidate(...)`、异步 purser 门面）与 `SyncSpiderContext`（`ctx.invalidate(...)`、阻塞门面），字段完全一致。
+- purser 门面按 (语法, 模式) 唯一化：async × inline/thread/process → `Purser` / `ThreadPurser` / `ProcessPurser`；sync × inline/thread/process → `SyncPurser`（`SyncThreadPurser` 也接受）/ `SyncThreadPurser` / `SyncProcessPurser`。不匹配在引擎构造阶段报 `ConfigError`。
+- 资源访问统一为 purser 原生语法：异步门面 `await ctx.purser.get_pool(name)`，阻塞门面 `ctx.purser.pool(name)`；`ThreadPurser` 只提供 `get_pool`。
+- 同步语法的组件在返回 awaitable 时报 `ConfigError`；引擎不再静默 `await` 同步钩子的返回值。
+- 语法校验改为双向且统一：新增 `SyntaxMismatch`（`ConfigError` 子类），`Caller` 成为唯一校验点，回调、errback、中间件、管道、统计导出器、信号处理器双向混用都会报错。组件在构造/启动期先做静态校验，运行期那些原本只记日志的隔离路径（`close_session`、任务失败/放弃钩子、请求丢弃钩子、errback、信号发送、`close_spider`、统计导出）会重新抛出该异常，不再吞掉或重试。
+- 删除 `FeedPipeline` 混入用户管道列表的内部实现：feed 写入器是框架自有同步组件，改由 `PipelineManager` 单独持有并直接调用，用户的管道列表只包含作者代码。
 - 依赖 `pypurser>=0.9.1`：`RemoteLease` 的 `renew()` / `release()` 改为 `async`；`use_limit=N` 允许完整完成 N 次使用。
-- 同步 worker（`SyncProcessPurser`）拿到的租约是 `SyncRemoteLease`，`renew()` / `release()` / `with` 均为阻塞调用；异步 worker（`ProcessPurser`）拿到可 `await` 的 `RemoteLease`。租约语法始终与钩子范式一致，调用点不再需要 `_maybe_await`。
+- 异步门面的 `register_adapter()` / `create_pool()` / `ensure_pool()` / `get_pool()` / `pool()` 全部为协程，异步路径需 `await`；`open_worker_purser` 相应改为 `async`。
+- 同步 worker（`SyncProcessPurser`）拿到的租约是 `SyncRemoteLease`，`renew()` / `release()` / `with` 均为阻塞调用；异步 worker（`ProcessPurser`）拿到可 `await` 的 `RemoteLease`。租约语法始终与钩子范式一致。
 - 租约生命周期完整对齐钩子范式：`mark_used()` / `expired()` / `renew()` / `release()` / `ban()` 在异步钩子里全部 `await`，同步钩子里全部直接调用；属性读写保持同步。
-- `ctx.invalidate(outcome)` 改为 `async`，需写成 `await ctx.invalidate(...)`；`ctx.session.invalidate(...)` 同样是协程。
+- `ctx.invalidate(outcome)` 在异步上下文改为协程，需写成 `await ctx.invalidate(...)`；`ctx.session.invalidate(...)` 同样跟随语法。
 - 删除 `WorkerSession.release(name, outcome=...)`：提前归还直接对租约调用 `await lease.release(...)`（同步钩子里 `lease.release(...)`），`release()` 幂等。
 - `USER_AGENT` 默认值改为 `pcrawl/0.4`。
 
 ### 新增
 
+- `SyncSpider` 与 `SyncSpiderContext`：阻塞钩子 + 阻塞 purser 门面的完整一条链；`inline` 模式下阻塞钩子经 `asyncio.to_thread` 执行，不阻塞事件循环。
+- `Caller` 统一调用用户代码：按语法选择同步调用或 `await`，`inline` + sync 时把阻塞钩子与同步迭代器挪到 worker 线程；`Caller.ensure()` 拒绝反语法的可调用对象。
+- 双保险校验：钩子语法在类创建时（`__init_subclass__` 解析含继承的 hook 并抛 `TypeError`，同时拒绝子类覆写 `syntax`）与引擎构造时（`ConfigError`）各校验一次；中间件、管道、导出器、信号处理器另在构造/启动期校验（`SyntaxMismatch`）。
+- `CrawlerEngine` 新增 `mode` 参数与 `mode` / `syntax` 属性；CLI 新增 `--mode {inline,thread,process}`，`--workers` 在三种模式下统一生效。
 - `CrawlerEngine` 新增 `spider_args`：Python 脚本可向 Spider 构造传参（等价 Scrapy 的 `CrawlerProcess.crawl(MySpider, **kwargs)`），参数写入实例属性，父实例与每个 thread/process worker 实例共用同一份；传入 Spider 实例时再给 `spider_args` 报 `ConfigError`。
 - CLI `crawl` 支持 Scrapy 风格的 `-a NAME=VALUE`（可重复，值按 `-s` 的字面量规则解析）；新增 `pcrawl.cmdline.execute`，在 Python 脚本中执行完整 CLI 并抛出带退出码的 `SystemExit`。
 - `LeaseLimitReached` 纳入会话管理：引擎以 `QUOTA_EXHAUSTED` 回收会话，当前条目重新排队且不消耗重试预算；`open_session` 阶段触顶按容量不足重试。
 - `lease.ban(reason=...)` 一步完成“BANNED 归还 + 资源退役 + 撤销同资源其他租约”，替代手拼 `release(...)` + `pool.admin.ban(...)`；幂等，可配合 `await ctx.invalidate(...)` 换资源。
-- 文档新增 `await lease.mark_used()` 的用量到顶用法：`use_limit=N` 的第 N 次使用成功，第 N+1 次调用才抛 `LeaseLimitReached` 触发换资源。
+- `await lease.mark_used()` 的用量到顶用法：`use_limit=N` 的第 N 次使用成功，第 N+1 次调用才抛 `LeaseLimitReached` 触发换资源。
+- Task 级去重：`TASK_DEDUP_TTL`（默认 `0`，关闭）与 `TASK_DEDUP_CAPACITY`（默认 1,000,000）；指纹为 `route + 规范化 payload`，`Task(dont_filter=True)` 跳过判重，`nack` 与崩溃恢复重投不重新判重，被过滤任务计 `task_filtered`；process 模式指纹表随 `Manager` 共享。
+
+### 移除
+
+- `AsyncSpider`、`MultiThreadSpider`、`MultiProcessSpider`。
+- `Spider.execution_mode`、`Settings.purser_mode`、CLI `--purser`。
+- 零参数 `start_requests(self)` 种子路径。
+
+### 文档
+
+- 新增《语法与执行模式》设计文档，重写《从 Scrapy 迁移》与《资源会话》，同步 CLI、配置、快速开始、队列、运维与参考页。
 
 ## 0.3.0
 

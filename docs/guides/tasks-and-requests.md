@@ -71,15 +71,16 @@ request = Request(
 `Response` 内置 parsel 选择器，并自动识别页面 `<base href>`：
 
 ```python
-def parse(self, response):
+async def parse(self, response, ctx=None):
     title = response.css("h1::text").get()
     data = response.json()                    # JSON 响应
     next_url = response.urljoin("/page/2")
     yield response.follow(next_url, callback=self.parse_page)
-    yield from response.follow_all(
+    for request in response.follow_all(
         response.css("a.detail::attr(href)").getall(),
         callback=self.parse_detail,
-    )
+    ):
+        yield request
 ```
 
 `follow()` 默认沿用当前请求的 `callback`、`meta`、`cb_kwargs`、`route` 和 `priority`；传入新的 `callback` 可覆盖。
@@ -117,21 +118,20 @@ probe = Request(
 | 入口 | 作用 | 允许产出 |
 | --- | --- | --- |
 | `start_urls` | 最简入口；基类 `start_tasks` 生成 `Task(payload={"url": ...})` | URL 字符串 |
-| `start_tasks(ctx)` | 自定义任务源；父进程后台流式生产，支持背压 | `Task` |
-| `start_requests(task, ctx)` | 每个 Task 转成一个或多个 Request | `Request`、`Item`、`Task`、`Mapping` |
-| `start_requests(self)` | 零参数一次性入口；worker 启动前由父进程灌入请求队列 | `Request` |
+| `start_tasks(ctx=None)` | 自定义任务源；父进程后台流式生产，支持背压 | `Task` |
+| `start_requests(task, ctx=None)` | 每个 Task 转成一个或多个 Request | `Request`、`Item`、`Task`、`Mapping` |
 | `parse(response[, ctx])` | 默认回调 | `Request`、`Item`、`Task`、`Mapping` |
 
-零参数 `start_requests` 是“种子钩子”，会替代 `start_urls`/基类 `start_tasks` 的播种，且不能与自定义 `start_tasks` 同时使用（构造时报 `ConfigError`）。重写 `start_tasks` 时，基类 `start_requests` 仍期望 `task.payload["url"]`；自定义 payload 请同时重写 `start_requests(task, ctx)`。
+种子只有 `start_tasks` 一条路径：零参数 `start_requests` 形态已删除。重写 `start_tasks` 时，基类 `start_requests` 仍期望 `task.payload["url"]`；自定义 payload 请同时重写 `start_requests(task, ctx)`。
 
 ## 回调签名
 
 回调、errback、中间件和 Pipeline 钩子都支持两种写法：
 
 - Scrapy 风格：`parse(self, response)`、`process_request(request, spider)`；
-- 需要上下文：在末尾加 `ctx` 参数，或使用名为 `ctx` 的参数。
+- 需要上下文：在末尾加 `ctx` 参数，或使用名为 `ctx` / `context` 的参数。
 
-同步函数与 `async def` 都支持。跨进程队列中的 callback/errback 会被序列化为 `module:qualname` 或方法名；thread 模式在 claim 后把绑定方法重绑定到执行 worker。因此优先使用可导入的模块级函数或 Spider 方法。
+写法由蜘蛛语法决定：`Spider` 的钩子用 `async def` / 异步生成器，`SyncSpider` 的钩子用 `def` / 生成器；混用会在类创建时抛 `TypeError`。跨进程队列中的 callback/errback 会被序列化为 `module:qualname` 或方法名；thread 模式在 claim 后把绑定方法重绑定到执行 worker。因此优先使用可导入的模块级函数或 Spider 方法。
 
 ## 去重、重试与 errback
 
@@ -145,6 +145,17 @@ probe = Request(
 - `Request(dont_filter=True)` 或 `put(..., skip_dedup=True)` 跳过判重；
 - 被过滤的请求不入队、不触发回调，计 `request_filtered`；
 - `nack` 重投不重新判重，因此重试不会被自己挡住。
+
+Task 级去重默认关闭，按 `route + 规范化 payload` 生成指纹（不含 `id`、`created_at`、`retries`、`priority`）：
+
+| 设置 | 默认 | 作用 |
+| --- | --- | --- |
+| `TASK_DEDUP_TTL` | `0.0` | Task 指纹保留秒数；`0` 关闭 Task 去重 |
+| `TASK_DEDUP_CAPACITY` | `1_000_000` | 指纹表容量上限；淘汰规则与请求指纹相同，`0` 表示不限制 |
+
+- `Task(dont_filter=True)` 跳过判重；被过滤的 Task 不入队，计 `task_filtered`；
+- `nack` 重投与崩溃恢复重投不重新判重；
+- process 模式的指纹表放在共享 `Manager` 字典里。
 
 ```python
 from pcrawl import Settings
@@ -185,7 +196,7 @@ settings = Settings(
 | `heartbeat(ids)` | 续期在途条目的 deadline（共享内存队列） |
 | `size()` | 未完成条目数，包含在途条目 |
 
-投递语义是 **at-least-once**：claim 之后必须 `ack` 才算完成。共享内存队列把在途条目连同 deadline 放进 `Manager` 字典，worker 心跳停止、超时或崩溃后条目会被重新入队，因此同一条 task/request 可能被执行多次，业务侧需保证幂等。`inline` / `async` / `thread` 使用的内存队列在同一进程内没有崩溃恢复概念，`ack` 与 `heartbeat` 是空操作，重投只由 `nack` 触发；运行时退出前会把在途 claim 全部 `nack` 回队列。
+投递语义是 **at-least-once**：claim 之后必须 `ack` 才算完成。共享内存队列把在途条目连同 deadline 放进 `Manager` 字典，worker 心跳停止、超时或崩溃后条目会被重新入队，因此同一条 task/request 可能被执行多次，业务侧需保证幂等。`inline` / `thread` 使用的内存队列在同一进程内没有崩溃恢复概念，`ack` 与 `heartbeat` 是空操作，重投只由 `nack` 触发；运行时退出前会把在途 claim 全部 `nack` 回队列。
 
 `Settings(queue_order="priority")` 让两种队列都优先取 `priority` 大的条目，同优先级内保持入队顺序；默认 `"fifo"` 按入队顺序。
 

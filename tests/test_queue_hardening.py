@@ -114,7 +114,7 @@ def test_shared_memory_request_queue_delayed_nack():
     asyncio.run(scenario())
 
 
-def _shared_task_queue(manager, *, inflight_timeout: float = 0.0):
+def _shared_task_queue(manager, *, inflight_timeout: float = 0.0, dedup_ttl: float = 0.0):
     return SharedMemoryTaskQueue(
         manager.list(),
         manager.Lock(),
@@ -122,6 +122,8 @@ def _shared_task_queue(manager, *, inflight_timeout: float = 0.0):
         processing=manager.dict(),
         deadline=manager.dict(),
         inflight_timeout=inflight_timeout,
+        dedup=manager.dict(),
+        dedup_ttl=dedup_ttl,
     )
 
 
@@ -270,6 +272,86 @@ def test_shared_memory_request_queue_requeues_claims_of_dead_owner():
             manager.shutdown()
 
     asyncio.run(scenario())
+
+
+def test_memory_task_dedup_filters_duplicates():
+    async def scenario():
+        queue = MemoryTaskQueue(dedup_ttl=60.0)
+        assert await queue.put(Task(route="r", payload={"n": 1})) is True
+        # Identity fields (id/priority/created_at) do not distinguish tasks.
+        assert await queue.put(Task(route="r", payload={"n": 1}, priority=5)) is False
+        assert await queue.put(Task(route="r", payload={"n": 2})) is True
+        assert await queue.size() == 2
+
+    asyncio.run(scenario())
+
+
+def test_memory_task_dedup_is_off_by_default():
+    async def scenario():
+        queue = MemoryTaskQueue()
+        assert await queue.put(Task(route="r", payload={"n": 1})) is True
+        assert await queue.put(Task(route="r", payload={"n": 1})) is True
+
+    asyncio.run(scenario())
+
+
+def test_memory_task_dedup_honours_dont_filter():
+    async def scenario():
+        queue = MemoryTaskQueue(dedup_ttl=60.0)
+        assert await queue.put(Task(route="r", payload={"n": 1})) is True
+        assert (
+            await queue.put(Task(route="r", payload={"n": 1}, dont_filter=True))
+            is True
+        )
+
+    asyncio.run(scenario())
+
+
+def test_memory_task_dedup_expires():
+    async def scenario():
+        queue = MemoryTaskQueue(dedup_ttl=0.05)
+        assert await queue.put(Task(route="r", payload={"n": 1})) is True
+        assert await queue.put(Task(route="r", payload={"n": 1})) is False
+        await asyncio.sleep(0.08)
+        assert await queue.put(Task(route="r", payload={"n": 1})) is True
+
+    asyncio.run(scenario())
+
+
+def test_memory_task_requeue_bypasses_dedup():
+    async def scenario():
+        queue = MemoryTaskQueue(dedup_ttl=60.0)
+        task = Task(route="r", payload={"n": 1})
+        assert await queue.put(task) is True
+        claimed = await queue.claim(timeout=0.01)
+        assert claimed is not None
+        await queue.nack(claimed)
+        assert await queue.size() == 1
+        retried = await queue.claim(timeout=0.01)
+        assert retried is not None and retried.id == task.id
+
+    asyncio.run(scenario())
+
+
+def test_shared_memory_task_dedup():
+    async def scenario():
+        ctx = multiprocessing.get_context("spawn")
+        manager = ctx.Manager()
+        try:
+            queue = _shared_task_queue(manager, dedup_ttl=60.0)
+            assert await queue.put(Task(route="r", payload={"n": 1})) is True
+            assert await queue.put(Task(route="r", payload={"n": 1})) is False
+            assert await queue.size() == 1
+        finally:
+            manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_task_dont_filter_round_trips_through_dict():
+    task = Task(route="r", payload={"n": 1}, dont_filter=True)
+    restored = Task.from_dict(task.to_dict())
+    assert restored.dont_filter is True
 
 
 def test_memory_request_dedup_expires():

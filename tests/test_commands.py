@@ -132,9 +132,9 @@ def test_crawl_passes_spider_args(tmp_path, monkeypatch, capsys) -> None:
         "    name = 'arged'\n"
         "    region = 'cn'\n"
         "    limit = 0\n\n"
-        "    def start_tasks(self):\n"
+        "    async def start_tasks(self):\n"
         "        yield Task(payload={})\n\n"
-        "    def start_requests(self, task, ctx):\n"
+        "    async def start_requests(self, task, ctx):\n"
         "        ctx.stats.inc(f'arg.{self.region}.{self.limit}')\n"
         "        yield Item(region=self.region)\n",
     )

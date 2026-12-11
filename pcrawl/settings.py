@@ -21,7 +21,6 @@ from .project import (
 )
 
 QueueOrder = _defaults.QueueOrder
-PurserMode = _defaults.PurserMode
 
 DEFAULT_CONFIG_FILE = CONFIG_FILE
 
@@ -43,6 +42,8 @@ _ALIASES = {
     "TASK_MAX_RETRIES": "task_max_retries",
     "TASK_RETRY_DELAY": "task_retry_delay",
     "TASK_SEED_HIGH_WATERMARK": "task_seed_high_watermark",
+    "TASK_DEDUP_TTL": "task_dedup_ttl",
+    "TASK_DEDUP_CAPACITY": "task_dedup_capacity",
     "REQUEST_HIGH_WATERMARK": "request_high_watermark",
     "REQUEST_MAX_RETRIES": "request_max_retries",
     "REQUEST_RETRY_DELAY": "request_retry_delay",
@@ -79,7 +80,6 @@ _ALIASES = {
     "SPIDER_MIDDLEWARES": "spider_middlewares",
     "SPIDER_MODULES": "spider_modules",
     "ITEM_PIPELINES": "item_pipelines",
-    "PURSER_MODE": "purser_mode",
     "RESOURCE_RETRIES": "resource_retries",
     "MP_START_METHOD": "mp_start_method",
     "PROCESS_STATS_INTERVAL": "process_stats_interval",
@@ -108,6 +108,8 @@ _RETIRED_SETTINGS = {
     "REDIS_URL": "Redis queues were removed in 0.3.0; remove REDIS_URL",
     "REDIS_KEY": "Redis queues were removed in 0.3.0; remove REDIS_KEY",
     "VISIBILITY_TIMEOUT": "use INFLIGHT_TIMEOUT instead of VISIBILITY_TIMEOUT",
+    "PURSER_MODE": "purser_mode was removed in 0.4.0; return the facade from "
+    "start_resources(*, mode) instead",
 }
 
 _MISSING = object()
@@ -194,6 +196,8 @@ class Settings:
     task_max_retries: int = _defaults.TASK_MAX_RETRIES
     task_retry_delay: float = _defaults.TASK_RETRY_DELAY
     task_seed_high_watermark: int = _defaults.TASK_SEED_HIGH_WATERMARK
+    task_dedup_ttl: float = _defaults.TASK_DEDUP_TTL
+    task_dedup_capacity: int = _defaults.TASK_DEDUP_CAPACITY
     request_high_watermark: int = _defaults.REQUEST_HIGH_WATERMARK
     request_max_retries: int = _defaults.REQUEST_MAX_RETRIES
     request_retry_delay: float = _defaults.REQUEST_RETRY_DELAY
@@ -230,7 +234,6 @@ class Settings:
     spider_modules: Any = _defaults.SPIDER_MODULES
     newspider_module: str | None = _defaults.NEWSPIDER_MODULE
 
-    purser_mode: PurserMode = _defaults.PURSER_MODE
     resource_retries: int = _defaults.RESOURCE_RETRIES
 
     mp_start_method: str = _defaults.MP_START_METHOD
@@ -424,9 +427,9 @@ class Settings:
     def validate(self) -> None:
         if any(str(key).upper() in ("MODE", "PCRAWL_MODE") for key in self._extra):
             raise ConfigError(
-                "execution mode is defined by the Spider class "
-                "(Spider/AsyncSpider/MultiThreadSpider/MultiProcessSpider); "
-                "remove MODE/mode from settings"
+                "execution mode is a CrawlerEngine argument; pass mode= to "
+                "CrawlerEngine or --mode on the CLI, and remove MODE/mode "
+                "from settings"
             )
         for key in self._extra:
             retired = _RETIRED_SETTINGS.get(str(key).upper())
@@ -434,8 +437,6 @@ class Settings:
                 raise ConfigError(retired)
         if self.queue_order not in ("fifo", "priority"):
             raise ConfigError(f"unknown queue_order: {self.queue_order!r}")
-        if self.purser_mode not in ("auto", "off", "embedded", "local"):
-            raise ConfigError(f"unknown purser_mode: {self.purser_mode!r}")
         if self.resource_retries < 0:
             raise ConfigError("resource_retries must be >= 0")
         if self.workers < 1:
@@ -444,6 +445,10 @@ class Settings:
             raise ConfigError("task_max_retries must be >= 0")
         if self.task_seed_high_watermark < 0:
             raise ConfigError("task_seed_high_watermark must be >= 0")
+        if self.task_dedup_ttl < 0:
+            raise ConfigError("task_dedup_ttl must be >= 0 (0 disables dedup)")
+        if self.task_dedup_capacity < 0:
+            raise ConfigError("task_dedup_capacity must be >= 0")
         if self.request_high_watermark < 0:
             raise ConfigError("request_high_watermark must be >= 0")
         if self.request_max_retries < 0:

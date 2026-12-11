@@ -25,9 +25,23 @@ def test_build_downloader_honours_from_settings():
 
     class CustomDownloader:
         @classmethod
-        def from_settings(cls, settings, throttle=None):
-            seen.append((settings, throttle))
+        def from_settings(cls, settings):
+            seen.append(settings)
             return cls()
+
+    throttle = object()
+    settings = Settings(downloader=CustomDownloader)
+    built = build_downloader(settings, throttle=throttle)
+    assert isinstance(built, CustomDownloader)
+    assert seen == [settings]
+
+
+def test_build_downloader_passes_throttle_to_plain_classes():
+    seen = []
+
+    class CustomDownloader:
+        def __init__(self, settings, throttle):
+            seen.append((settings, throttle))
 
     throttle = object()
     settings = Settings(downloader=CustomDownloader)
@@ -93,7 +107,7 @@ def test_engine_uses_the_configured_downloader():
         name = "offline"
         start_urls = ("http://example.test/",)
 
-        def parse(self, response):
+        async def parse(self, response):
             yield Item(url=response.url, title=response.css("title::text").get())
 
     stats = CrawlerEngine(

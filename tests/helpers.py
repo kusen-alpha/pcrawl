@@ -3,83 +3,88 @@ from __future__ import annotations
 import pytest
 
 from pcrawl import (
-    AsyncSpider,
     CloseSpider,
     Item,
-    MultiProcessSpider,
     Request,
     Response,
     Spider,
+    SyncSpider,
     Task,
 )
 
 
-def _purser_for(mode: str):
+def _purser_for(mode: str, syntax: str = "async"):
     pytest.importorskip("purser")
-    from purser import EmbeddedPurser, ProcessPurser
+    import purser
 
-    return EmbeddedPurser() if mode in ("inline", "async") else ProcessPurser()
+    if mode == "inline":
+        return purser.Purser() if syntax == "async" else purser.SyncPurser()
+    if mode == "thread":
+        return purser.ThreadPurser() if syntax == "async" else purser.SyncThreadPurser()
+    return (
+        purser.ProcessPurser() if syntax == "async" else purser.SyncProcessPurser()
+    )
 
 
-class ProcessItemSpider(MultiProcessSpider):
+class ItemSpider(Spider):
     name = "process-items"
     count = 12
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx=None):
         yield Item(index=task.payload["index"], worker=ctx.worker_id)
 
 
-class ProcessArgsSpider(MultiProcessSpider):
+class ArgsSpider(Spider):
     name = "process-args"
     count = 4
     tag = "unset"
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx=None):
         ctx.stats.inc(f"arg.{self.tag}")
         yield Item(index=task.payload["index"], tag=self.tag)
 
 
-class ProcessLifecycleSpider(MultiProcessSpider):
+class LifecycleSpider(Spider):
     name = "process-lifecycle"
     count = 4
     events: list[str] = []
 
-    def open_spider(self):
+    async def open_spider(self):
         type(self).events.append("open")
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx=None):
         yield Item(index=task.payload["index"])
 
-    def close_spider(self, reason):
+    async def close_spider(self, reason):
         type(self).events.append(f"close:{reason}")
 
 
-class ProcessCloseSpider(MultiProcessSpider):
+class CloseSpiderHelper(Spider):
     name = "process-close"
     count = 6
     closed_reason: str | None = None
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx=None):
         yield Item(index=task.payload["index"])
         raise CloseSpider("enough")
 
-    def close_spider(self, reason):
+    async def close_spider(self, reason):
         type(self).closed_reason = reason
 
 
@@ -87,20 +92,24 @@ class CallbackSpider(Spider):
     name = "callback"
     count = 6
 
-    def start_requests(self):
+    async def start_tasks(self, ctx=None):
         for index in range(self.count):
-            yield Request(url=f"http://local/{index}", callback="parse_item")
+            yield Task(payload={"index": index})
 
-    def parse_item(self, response: Response):
+    async def start_requests(self, task, ctx=None):
+        index = task.payload["index"]
+        yield Request(url=f"http://local/{index}", callback="parse_item")
+
+    async def parse_item(self, response: Response):
         yield Item(url=response.url, source=response.meta.get("source", "seed"))
 
 
-class ProcessHttpSpider(MultiProcessSpider):
+class HttpSpider(Spider):
     name = "process-http"
     start_urls: tuple[str, ...] = ()
     count = 2
 
-    def parse(self, response: Response):
+    async def parse(self, response: Response):
         yield Item(done=True)
 
 
@@ -108,11 +117,11 @@ class AsyncCallbackSpider(Spider):
     name = "async-callback"
     count = 3
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    async def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx=None):
         await _yield_one()
         yield Item(index=task.payload["index"])
 
@@ -127,8 +136,10 @@ class SessionSpider(Spider):
 
     async def start_resources(self, *, mode):
         ps = _purser_for(mode)
-        ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
-        await ps.pool("account").upsert(
+        pool = await ps.create_pool(
+            "account", "account", acquire_mode="lease", max_slots=1
+        )
+        await pool.upsert(
             [
                 {"id": "a1", "username": "u1"},
                 {"id": "a2", "username": "u2"},
@@ -137,61 +148,61 @@ class SessionSpider(Spider):
         )
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
     async def open_session(self, ctx):
-        lease = await ctx.purser.pool("account").acquire()
+        pool = await ctx.purser.get_pool("account")
+        lease = await pool.acquire()
         ctx.session.leases["account"] = lease
         ctx.session.user["account"] = lease.payload
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx=None):
         yield Item(
             index=task.payload["index"],
             account=ctx.user["account"]["username"],
         )
 
-    def close_session(self, ctx, reason):
+    async def close_session(self, ctx, reason):
         ctx.session.user.clear()
 
 
-class ProcessSessionSpider(SessionSpider):
-    execution_mode = "process"
-
-
-class AsyncSessionSpider(SessionSpider):
-    execution_mode = "async"
-
-
-class AutoSessionSpider(AsyncSpider):
+class AutoSessionSpider(SessionSpider):
     name = "auto-session"
-    count = 4
     seen_modes: list[str] = []
 
     async def start_resources(self, *, mode):
         type(self).seen_modes.append(mode)
-        ps = _purser_for(mode)
+        return await super().start_resources(mode=mode)
+
+
+class SyncSessionSpider(SyncSpider):
+    name = "sync-session"
+    count = 5
+
+    def start_resources(self, *, mode):
+        ps = _purser_for(mode, "sync")
         ps.create_pool("account", "account", acquire_mode="lease", max_slots=1)
-        await ps.pool("account").upsert(
+        ps.pool("account").upsert(
             [
-                {"id": "auto-a1", "username": "auto-u1"},
-                {"id": "auto-a2", "username": "auto-u2"},
+                {"id": "a1", "username": "u1"},
+                {"id": "a2", "username": "u2"},
             ],
             import_validate="on_import",
         )
         return ps
 
-    def start_tasks(self):
+    def start_tasks(self, ctx=None):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    async def open_session(self, ctx):
-        lease = await ctx.purser.pool("account").acquire()
+    def open_session(self, ctx):
+        lease = ctx.purser.pool("account").acquire()
         ctx.session.leases["account"] = lease
         ctx.session.user["account"] = lease.payload
 
-    def start_requests(self, task, ctx):
+    def start_requests(self, task, ctx=None):
         yield Item(
             index=task.payload["index"],
             account=ctx.user["account"]["username"],
@@ -201,13 +212,13 @@ class AutoSessionSpider(AsyncSpider):
         ctx.session.user.clear()
 
 
-class AutoInlineSessionSpider(AutoSessionSpider):
-    execution_mode = "inline"
+class SyncItemSpider(SyncSpider):
+    name = "sync-items"
+    count = 6
 
+    def start_tasks(self, ctx=None):
+        for index in range(self.count):
+            yield Task(payload={"index": index})
 
-class AutoThreadSessionSpider(AutoSessionSpider):
-    execution_mode = "thread"
-
-
-class AutoProcessSessionSpider(AutoSessionSpider):
-    execution_mode = "process"
+    def start_requests(self, task, ctx=None):
+        yield Item(index=task.payload["index"], worker=ctx.worker_id)

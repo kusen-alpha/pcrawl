@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -12,31 +13,41 @@ from .log import SpiderLoggerAdapter
 from .session import WorkerSession
 from .settings import Settings
 from .task import Task
+from .utils import SpiderSyntax
 
 if TYPE_CHECKING:
-    from purser import (
-        EmbeddedPurser,
-        ProcessPurser,
-        SyncProcessPurser,
-        UsageOutcome,
-    )
-
     from .protocols import Downloader
     from .runtime import WorkerRuntime
     from .signals import SignalManager
     from .stats import Stats
 
-ExecutionMode = Literal["inline", "async", "thread", "process"]
+ExecutionMode = Literal["inline", "thread", "process"]
+
+#: Hooks whose syntax is governed by the spider base class.
+HOOK_NAMES: tuple[str, ...] = (
+    "start_tasks",
+    "start_requests",
+    "parse",
+    "open_spider",
+    "close_spider",
+    "open_session",
+    "close_session",
+    "session_routes",
+    "start_resources",
+    "on_task_error",
+    "on_task_dropped",
+    "on_request_dropped",
+)
 
 
 @dataclass
-class SpiderContext:
+class _ContextBase:
     """Per-worker context passed to Spider hooks and callbacks."""
 
-    spider: Spider
+    spider: Any
     settings: Settings
     session: WorkerSession | None
-    purser: EmbeddedPurser | ProcessPurser | SyncProcessPurser | None
+    purser: Any
     stats: Stats
     signals: SignalManager
     worker_id: str
@@ -54,7 +65,12 @@ class SpiderContext:
             "ctx.user is only available inside a worker session"
         ).user
 
-    async def invalidate(self, outcome: UsageOutcome | None = None) -> None:
+
+@dataclass
+class SpiderContext(_ContextBase):
+    """Async-syntax context: ``await ctx.invalidate(outcome)``."""
+
+    async def invalidate(self, outcome: Any = None) -> None:
         """Recycle the session once the current task/request finishes.
 
         Use this for account anomalies, manual bans or exhausted quotas. The
@@ -62,29 +78,75 @@ class SpiderContext:
         its leases and opens a fresh one.
         """
 
-        await self._require_session(
+        self._require_session(
             "ctx.invalidate requires a worker session"
         ).invalidate(outcome)
 
 
-class Spider:
-    """Base spider.
+@dataclass
+class SyncSpiderContext(_ContextBase):
+    """Blocking-syntax context: ``ctx.invalidate(outcome)``."""
 
-    The API follows Scrapy's shape (``start_requests`` / ``parse`` /
-    ``Request`` / ``Response``) and adds a durable ``Task`` layer plus a
-    resource-aware ``WorkerSession``. Browser objects, account objects and proxy
-    objects are deliberately *not* defined here: a spider subclass owns them.
+    def invalidate(self, outcome: Any = None) -> None:
+        """Recycle the session once the current task/request finishes."""
 
-    The execution mode is defined by the Spider class itself and cannot be
-    changed through ``Settings``. Subclass ``AsyncSpider``,
-    ``MultiThreadSpider`` or ``MultiProcessSpider`` to select another mode.
-    """
+        self._require_session(
+            "ctx.invalidate requires a worker session"
+        ).invalidate(outcome)
 
-    execution_mode: ClassVar[ExecutionMode] = "inline"
+
+def _hook_function(raw: Any) -> Any:
+    if isinstance(raw, (staticmethod, classmethod)):
+        return raw.__func__
+    return raw
+
+
+def _is_async_hook(func: Any) -> bool:
+    return inspect.iscoroutinefunction(func) or inspect.isasyncgenfunction(func)
+
+
+def validate_spider_hooks(cls: type[_SpiderBase]) -> None:
+    """Reject hook overrides that do not match the class's declared syntax."""
+
+    syntax = cls.syntax
+    for name in HOOK_NAMES:
+        raw = getattr(cls, name, None)
+        if raw is None:
+            continue
+        func = _hook_function(raw)
+        if not callable(func):
+            raise TypeError(f"{cls.__qualname__}.{name} must be callable")
+        is_async = _is_async_hook(func)
+        if syntax == "async" and not is_async:
+            raise TypeError(
+                f"{cls.__qualname__}.{name} must be an async def or async "
+                "generator when subclassing Spider; subclass SyncSpider for "
+                "blocking hooks"
+            )
+        if syntax == "sync" and is_async:
+            raise TypeError(
+                f"{cls.__qualname__}.{name} must be a plain def or generator "
+                "when subclassing SyncSpider; subclass Spider for async hooks"
+            )
+
+
+class _SpiderBase:
+    """Shared spider state; subclasses pick the syntax via the base class."""
+
+    syntax: ClassVar[SpiderSyntax] = "async"
     name: str = ""
     start_urls: tuple[str, ...] = ()
     custom_settings: Settings | Mapping[str, Any] = {}
     settings: Settings
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if "syntax" in cls.__dict__ and _SpiderBase not in cls.__bases__:
+            raise TypeError(
+                f"{cls.__qualname__} must not set syntax; subclass Spider "
+                "(async) or SyncSpider (sync) to choose a syntax"
+            )
+        validate_spider_hooks(cls)
 
     def __init__(self, **spider_args: Any) -> None:
         """Accept per-run parameters, mirroring Scrapy's spider arguments.
@@ -107,44 +169,11 @@ class Spider:
             {"spider": name},
         )
 
-    def start_tasks(self, ctx: SpiderContext | None = None) -> Iterator[Task]:
-        """Yield initial durable ``Task`` objects for the engine queue.
-
-        The base implementation turns each ``start_urls`` entry into a
-        ``Task(payload={"url": url})``. Override this method to read tasks from
-        a database, file, API, or any other source. Yield ``Task`` objects
-        only; HTTP work belongs in ``start_requests(task, ctx)``.
-
-        The seeding context has no session (``ctx.session is None``) but does
-        expose ``ctx.purser`` for read-only checks.
-        """
-
+    def _default_tasks(self) -> Iterator[Task]:
         for url in self.start_urls:
             yield Task(payload={"url": url})
 
-    def start_requests(
-        self,
-        task: Task | None = None,
-        ctx: SpiderContext | None = None,
-    ) -> Iterator[Request | Item]:
-        """Build requests from a durable ``Task``.
-
-        The base implementation understands tasks produced by the base
-        ``start_tasks``: ``task.payload["url"]`` becomes a ``Request`` with
-        ``self.parse`` as the callback. Override this method for custom task
-        payloads, or yield ``Item`` objects directly when no HTTP work is
-        needed.
-
-        A zero-argument override is treated as a seed hook and runs once on the
-        parent Spider; bound callbacks it produces are rebound to whichever
-        worker claims each request. The task-oriented forms run on the worker
-        that claims the task.
-        """
-
-        if task is None:
-            for seed in self.start_urls:
-                yield Request(url=seed, callback=self.parse)
-            return
+    def _default_requests(self, task: Task) -> Iterator[Request | Item]:
         url_value = task.payload.get("url")
         if not url_value:
             raise ConfigError(
@@ -153,41 +182,85 @@ class Spider:
             )
         yield Request(url=str(url_value), callback=self.parse)
 
-    def parse(self, response: Response, ctx: SpiderContext | None = None) -> Any:
+    def parse(self, response: Response, ctx: Any = None) -> Any:
+        """Parse a response; override in a subclass."""
+
+        raise NotImplementedError
+
+
+class Spider(_SpiderBase):
+    """Async-syntax spider.
+
+    Every hook is an ``async def`` or an async generator. The execution mode
+    is chosen at run time with ``CrawlerEngine(..., mode=...)``; the same
+    spider class runs unchanged in ``inline``, ``thread`` and ``process``.
+    """
+
+    syntax = "async"
+
+    async def start_tasks(self, ctx: SpiderContext | None = None) -> AsyncIterator[Any]:
+        """Yield initial durable ``Task`` objects for the engine queue.
+
+        The base implementation turns each ``start_urls`` entry into a
+        ``Task(payload={"url": url})``. Override this method to read tasks from
+        a database, file, API, or any other source. Yield ``Task`` objects
+        only; HTTP work belongs in ``start_requests(task, ctx)``.
+        """
+
+        for task in self._default_tasks():
+            yield task
+
+    async def start_requests(
+        self,
+        task: Task,
+        ctx: SpiderContext | None = None,
+    ) -> AsyncIterator[Any]:
+        """Build requests from a durable ``Task``.
+
+        The base implementation understands tasks produced by the base
+        ``start_tasks``: ``task.payload["url"]`` becomes a ``Request`` with
+        ``self.parse`` as the callback. Override this method for custom task
+        payloads, or yield ``Item`` objects directly when no HTTP work is
+        needed.
+        """
+
+        for result in self._default_requests(task):
+            yield result
+
+    async def parse(self, response: Response, ctx: SpiderContext | None = None) -> Any:
         """Parse a response; override in a subclass."""
 
         return None
 
-    def open_spider(self) -> Any:
+    async def open_spider(self) -> Any:
         """Run once before workers start.
 
         Called after resources are ready and before ``start_tasks``. Both
         ``thread`` and ``process`` modes run this once on the parent instance;
         every worker creates its own Spider and uses ``open_session`` for
-        worker-local setup. Sync or async implementations are both supported.
+        worker-local setup.
         """
 
         return None
 
-    def close_spider(self, reason: str) -> Any:
+    async def close_spider(self, reason: str) -> Any:
         """Run once after workers stop.
 
         ``reason`` is ``"finished"`` on normal completion, ``"error"`` when
         the run raises, or the value from a raised :class:`CloseSpider`.
-        Called before the queue and purser are closed. Sync or async
-        implementations are both supported.
+        Called before the queue and purser are closed.
         """
 
         return None
 
-    def open_session(self, ctx: SpiderContext) -> Any:
+    async def open_session(self, ctx: SpiderContext) -> Any:
         """Create browser/account state here.
 
         Acquire resources with the native purser API and store the leases on
         the session::
 
             async def open_session(self, ctx):
-                pool = ctx.purser.pool("accounts")
+                pool = await ctx.purser.pool("accounts")
                 ctx.session.leases["accounts"] = await pool.acquire(
                     AcquireRequest(consumer=ctx.worker_id, timeout=30.0)
                 )
@@ -196,14 +269,11 @@ class Spider:
         is retried by the runtime; a lost lease (``LeaseLost`` family) recycles
         the session. Call ``await ctx.invalidate(outcome)`` when the resource
         is unusable but no exception was raised.
-
-        In ``thread`` / ``process`` modes each worker's own Spider instance
-        runs this hook once per session.
         """
 
         return None
 
-    def close_session(self, ctx: SpiderContext, reason: str) -> Any:
+    async def close_session(self, ctx: SpiderContext, reason: str) -> Any:
         """Tear down browser/account state created in ``open_session``.
 
         The session's cookies live on ``ctx.session.cookies`` and are dropped
@@ -212,7 +282,7 @@ class Spider:
 
         return None
 
-    def session_routes(self, ctx: SpiderContext) -> set[str] | None:
+    async def session_routes(self, ctx: SpiderContext) -> set[str] | None:
         """Routes this session can serve; ``None`` or an empty set means any.
 
         Called once per session after ``open_session`` and before the first
@@ -228,39 +298,41 @@ class Spider:
     async def start_resources(self, *, mode: ExecutionMode) -> Any:
         """Construct the purser instance the run should use.
 
-        Build standard purser objects and return one of them; the engine
-        validates it against the execution mode, starts it and closes it after
-        the run::
+        Return a purser facade selected by ``mode`` and ``None`` when the
+        spider needs no resources. The engine validates the facade against the
+        (syntax, mode) matrix, starts it and closes it after the run::
 
             async def start_resources(self, *, mode):
                 ps = (
-                    EmbeddedPurser()
-                    if mode in ("inline", "async")
+                    Purser()
+                    if mode == "inline"
                     else ProcessPurser()
                 )
-                ps.register_adapter(AccountAdapter())
-                ps.create_pool("accounts", "account", acquire_mode="lease")
-                await ps.pool("accounts").upsert([{"id": "a1", "username": "u1"}])
+                await ps.register_adapter(AccountAdapter())
+                accounts = await ps.create_pool(
+                    "accounts", "account", acquire_mode="lease"
+                )
+                await accounts.upsert([{"id": "a1", "username": "u1"}])
                 return ps
-
-        Return ``None`` when the spider needs no resources. ``embedded`` (the
-        default purser) cannot serve ``thread`` / ``process`` workers; return
-        ``ProcessPurser`` there.
         """
 
         return None
 
-    def on_task_error(self, task: Task, exc: BaseException, ctx: SpiderContext) -> Any:
+    async def on_task_error(
+        self, task: Task, exc: BaseException, ctx: SpiderContext
+    ) -> Any:
         """Called for every task failure, before the retry/drop decision."""
 
         return None
 
-    def on_task_dropped(self, task: Task, exc: BaseException, ctx: SpiderContext) -> Any:
+    async def on_task_dropped(
+        self, task: Task, exc: BaseException, ctx: SpiderContext
+    ) -> Any:
         """Called once when a task is dropped after exhausting its retries."""
 
         return None
 
-    def on_request_dropped(
+    async def on_request_dropped(
         self,
         request: Request,
         failure: Any,
@@ -275,24 +347,107 @@ class Spider:
         return None
 
 
-class AsyncSpider(Spider):
-    """Async preset with coroutine-capable hooks and configurable workers."""
+class SyncSpider(_SpiderBase):
+    """Blocking-syntax spider.
 
-    execution_mode = "async"
-
-
-class MultiThreadSpider(Spider):
-    """Thread preset.
-
-    Each thread worker creates its own Spider instance. Queues, stats and
-    signals are shared, while Spider attributes remain worker-local across
-    sessions and tasks. Use ``session.user`` for session-scoped state.
+    Every hook is a plain ``def`` or a synchronous generator. Blocking hooks
+    run off the event loop in ``inline`` mode and directly on the worker
+    thread/process otherwise.
     """
 
-    execution_mode = "thread"
+    syntax = "sync"
+
+    def start_tasks(self, ctx: SyncSpiderContext | None = None) -> Iterator[Any]:
+        """Yield initial durable ``Task`` objects for the engine queue.
+
+        The base implementation turns each ``start_urls`` entry into a
+        ``Task(payload={"url": url})``. Override this method to read tasks from
+        a database, file, API, or any other source.
+        """
+
+        yield from self._default_tasks()
+
+    def start_requests(
+        self,
+        task: Task,
+        ctx: SyncSpiderContext | None = None,
+    ) -> Iterator[Any]:
+        """Build requests from a durable ``Task``.
+
+        The base implementation understands tasks produced by the base
+        ``start_tasks``. Override this method for custom task payloads, or
+        yield ``Item`` objects directly when no HTTP work is needed.
+        """
+
+        yield from self._default_requests(task)
+
+    def parse(self, response: Response, ctx: SyncSpiderContext | None = None) -> Any:
+        """Parse a response; override in a subclass."""
+
+        return None
+
+    def open_spider(self) -> Any:
+        """Run once before workers start."""
+
+        return None
+
+    def close_spider(self, reason: str) -> Any:
+        """Run once after workers stop."""
+
+        return None
+
+    def open_session(self, ctx: SyncSpiderContext) -> Any:
+        """Create browser/account state here.
+
+        The purser handle is blocking: call ``pool.acquire(...)`` directly,
+        without ``await``.
+        """
+
+        return None
+
+    def close_session(self, ctx: SyncSpiderContext, reason: str) -> Any:
+        """Tear down browser/account state created in ``open_session``."""
+
+        return None
+
+    def session_routes(self, ctx: SyncSpiderContext) -> set[str] | None:
+        """Routes this session can serve; ``None`` or an empty set means any."""
+
+        return None
+
+    def start_resources(self, *, mode: ExecutionMode) -> Any:
+        """Construct the blocking purser instance the run should use.
+
+        Return a blocking facade selected by ``mode`` and ``None`` when the
+        spider needs no resources.
+        """
+
+        return None
+
+    def on_task_error(
+        self, task: Task, exc: BaseException, ctx: SyncSpiderContext
+    ) -> Any:
+        """Called for every task failure, before the retry/drop decision."""
+
+        return None
+
+    def on_task_dropped(
+        self, task: Task, exc: BaseException, ctx: SyncSpiderContext
+    ) -> Any:
+        """Called once when a task is dropped after exhausting its retries."""
+
+        return None
+
+    def on_request_dropped(
+        self,
+        request: Request,
+        failure: Any,
+        ctx: SyncSpiderContext,
+    ) -> Any:
+        """Called once when a request is dropped or its result is discarded."""
+
+        return None
 
 
-class MultiProcessSpider(Spider):
-    """Process preset; every child process creates its own Spider instance."""
-
-    execution_mode = "process"
+SpiderClass = type[Spider] | type[SyncSpider]
+SpiderInstance = Spider | SyncSpider

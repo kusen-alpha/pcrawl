@@ -8,12 +8,7 @@ from .exceptions import ConfigError
 from .http import Request, Response
 from .settings import Settings
 from .throttle import InLoopThrottle
-from .utils import (
-    accepts_named_parameter,
-    accepts_positional_count,
-    load_object,
-    maybe_await,
-)
+from .utils import Caller, load_object
 
 
 class HttpDownloader:
@@ -32,6 +27,7 @@ class HttpDownloader:
         self.settings = settings
         self.throttle = throttle or InLoopThrottle(settings)
         self.cookies: CookieJar | None = None
+        self._caller = Caller("async")
         self._clients: dict[str | None, Any] = {}
 
     def _client_for(self, request: Request) -> Any:
@@ -84,9 +80,9 @@ class HttpDownloader:
                     timeout=request.meta.get("timeout", self.settings.download_timeout),
                 )
             except BaseException:
-                await maybe_await(self.throttle.record(token, None))
+                await self._caller.call(self.throttle.record, token, None)
                 raise
-            await maybe_await(self.throttle.record(token, response.status_code))
+            await self._caller.call(self.throttle.record, token, response.status_code)
         set_cookies = self._set_cookie_headers(response)
         if self.cookies is not None and set_cookies:
             self.cookies.update_from_response(str(response.url), set_cookies)
@@ -111,9 +107,9 @@ def build_downloader(settings: Settings, throttle: Any = None) -> Any:
     """Build the downloader named by ``DOWNLOADER``.
 
     The value may be a ``module:attr`` path, a class, a factory callable, or an
-    instance. Callables are tried with ``(settings, throttle)``,
-    ``(settings, throttle=...)`` and ``(settings)`` in that order. A class may
-    also define ``from_settings``. The default is :class:`HttpDownloader`.
+    instance. Classes and factories are called as ``value(settings, throttle)``
+    unless a class defines ``from_settings(settings)``. The default is
+    :class:`HttpDownloader`.
     """
 
     value = settings.downloader
@@ -122,16 +118,15 @@ def build_downloader(settings: Settings, throttle: Any = None) -> Any:
     if isinstance(value, str):
         value = load_object(value)
     if isinstance(value, type):
-        value = getattr(value, "from_settings", None) or value
-    elif hasattr(value, "fetch"):
+        factory = getattr(value, "from_settings", None)
+        if factory is not None:
+            return factory(settings)
+        return value(settings, throttle)
+    if hasattr(value, "fetch"):
         return value
     if not callable(value):
         raise ConfigError(
             f"DOWNLOADER must be a downloader instance, class or callable; "
             f"got {value!r}"
         )
-    if accepts_named_parameter(value, "throttle"):
-        return value(settings, throttle=throttle)
-    if accepts_positional_count(value, 2):
-        return value(settings, throttle)
-    return value(settings)
+    return value(settings, throttle)

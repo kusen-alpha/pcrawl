@@ -18,14 +18,14 @@ pcrawl genspider simple example.com
 也可以在 `myproject/spiders/simple.py` 里手写：
 
 ```python title="myproject/spiders/simple.py"
-from pcrawl import AsyncSpider, Item, Response
+from pcrawl import Item, Response, Spider
 
 
-class SimpleSpider(AsyncSpider):
+class SimpleSpider(Spider):
     name = "simple"
     start_urls = ("https://example.com/",)
 
-    def parse(self, response: Response):
+    async def parse(self, response: Response):
         yield Item(
             url=response.url,
             status=response.status,
@@ -52,9 +52,7 @@ from spiders import SimpleSpider
 
 stats = CrawlerEngine(SimpleSpider, {"workers": 4}).run()
 print(stats["item_scraped"])
-```
-
-`run()` 阻塞到所有 worker 结束，返回聚合后的统计字典。CLI 的 `--json` 会把它完整打印出来。
+````run()` 阻塞到所有 worker 结束，返回聚合后的统计字典。CLI 的 `--json` 会把它完整打印出来。
 
 需要按次向 Spider 传参时（例如动态起始 URL），用 `spider_args`，参数写入 Spider 实例；`thread` / `process` 模式下每个 worker 的新实例收到同一份参数：
 
@@ -83,36 +81,38 @@ stats = CrawlerEngine(
 `start_requests(task, ctx)` 可以直接产出 `Item`，也可以继续产出后续 `Task`：
 
 ```python
-from pcrawl import AsyncSpider, Item, Task
+from pcrawl import Item, Spider, Task
 
 
-class LocalSpider(AsyncSpider):
+class LocalSpider(Spider):
     name = "local"
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(100):
             yield Task(payload={"row": index})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx=None):
         row = task.payload["row"]
         yield Item(index=row, worker=ctx.worker_id)
 ```
 
 这条路径不创建下载器请求，但 Task 队列、重新入队、Pipeline 和统计仍然生效。
 
-## 5. 换一种执行模式
+## 5. 换一种语法或执行模式
 
-执行模式由 Spider 类决定，不能通过 Settings 或 CLI 覆盖：
+语法由基类决定：需要 `async def` / `await` 时继承 `Spider`，纯阻塞逻辑继承 `SyncSpider`。模式由调用点决定：
 
-```python
-from pcrawl import MultiProcessSpider
-
-
-class ProcessSpider(MultiProcessSpider, SimpleSpider):
-    pass
+```bash
+pcrawl crawl simple --mode thread --workers 4
 ```
 
-`ProcessSpider.execution_mode == "process"`。混入模式时**模式基类必须放在最左侧**，否则会继承到 `SimpleSpider` 的 `async`。多进程模式只在本机运行，任务与请求队列由 `multiprocessing.Manager` 的共享内存承载，不需要任何外部服务。
+```python
+from pcrawl import CrawlerEngine
+
+stats = CrawlerEngine(SimpleSpider, mode="thread", settings={"workers": 4}).run()
+```
+
+同一个 Spider 可以在 `inline` / `thread` / `process` 间切换，业务代码不用改。三种模式都只在本机运行；`process` 模式的任务与请求队列由 `multiprocessing.Manager` 的共享内存承载，不需要任何外部服务。语法与模式的组合细节见 [执行模式](../guides/execution-modes.md)。
 
 ## 下一步
 

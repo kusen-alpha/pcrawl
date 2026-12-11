@@ -15,7 +15,13 @@ from queue import Empty
 from types import ModuleType
 from typing import Any, cast
 
-from .exceptions import CloseSpider, ConfigError, ResourceUnavailable, WorkerError
+from .exceptions import (
+    CloseSpider,
+    ConfigError,
+    ResourceUnavailable,
+    SyntaxMismatch,
+    WorkerError,
+)
 from .http import Request
 from .item import Item
 from .log import LogCounterHandler, configure_logging, log_stats
@@ -41,7 +47,14 @@ from .queue import (
 from .runtime import WorkerRuntime
 from .settings import Settings
 from .signals import SPIDER_CLOSED, SPIDER_OPENED, SignalManager
-from .spider import ExecutionMode, Spider, SpiderContext
+from .spider import (
+    ExecutionMode,
+    SpiderClass,
+    SpiderContext,
+    SpiderInstance,
+    SyncSpiderContext,
+    validate_spider_hooks,
+)
 from .stats import Stats
 from .task import Task
 from .throttle import (
@@ -51,26 +64,31 @@ from .throttle import (
     process_throttle_from_config,
 )
 from .utils import (
-    accepts_no_required_args,
+    Caller,
     build_components,
-    call_maybe_ctx,
-    iter_results,
     load_object,
-    maybe_await,
     object_path,
 )
 
 logger = logging.getLogger("pcrawl.engine")
 
+_MODES: tuple[str, ...] = ("inline", "thread", "process")
+
 
 class CrawlerEngine:
-    """Owns execution mode, resource backend, queue and worker lifecycle."""
+    """Owns execution mode, resource backend, queue and worker lifecycle.
+
+    ``mode`` selects topology: ``inline`` runs workers as tasks on one event
+    loop, ``thread`` runs one event loop per worker thread, ``process`` runs
+    one worker process per slot. ``settings.workers`` sets the worker count.
+    """
 
     def __init__(
         self,
-        spider: type[Spider] | Spider,
+        spider: SpiderClass | SpiderInstance,
         settings: Settings | Mapping[str, Any] | None = None,
         *,
+        mode: ExecutionMode = "inline",
         settings_module: str | ModuleType | None = None,
         spider_args: Mapping[str, Any] | None = None,
         task_queue: TaskQueue | None = None,
@@ -83,19 +101,38 @@ class CrawlerEngine:
                 "spider_args require a Spider class; a Spider instance is "
                 "already constructed"
             )
+        if isinstance(spider, type):
+            spider_cls: SpiderClass = spider
+        else:
+            spider_cls = type(spider)
         self.spider_args = dict(spider_args or {})
-        self.spider_cls: type[Spider] = spider if isinstance(spider, type) else type(spider)
-        self.spider = spider(**self.spider_args) if isinstance(spider, type) else spider
-        self.settings = self._resolve_settings(settings, settings_module)
-        self.mode = self._resolve_execution_mode()
-        self.settings.validate()
-        self._validate_seed_mix()
-        if self.mode in ("thread", "process") and self.settings.purser_mode == "embedded":
+        self.spider_cls = spider_cls
+        self.spider: SpiderInstance = (
+            spider_cls(**self.spider_args) if isinstance(spider, type) else spider
+        )
+        if mode not in _MODES:
             raise ConfigError(
-                "embedded purser cannot be shared across threads/processes; "
-                "use purser_mode='local' or leave it on 'auto'"
+                f"mode must be one of {', '.join(repr(m) for m in _MODES)}; "
+                f"got {mode!r}"
             )
+        self.mode: ExecutionMode = mode
+        self.syntax = spider_cls.syntax
+        if self.syntax not in ("async", "sync"):
+            raise ConfigError(
+                f"{spider_cls.__name__}.syntax must be 'async' or 'sync'; "
+                f"got {self.syntax!r}"
+            )
+        try:
+            validate_spider_hooks(spider_cls)
+        except TypeError as exc:
+            raise ConfigError(str(exc)) from exc
+        self.settings = self._resolve_settings(settings, settings_module)
+        self.settings.validate()
         self.spider.settings = self.settings
+        self.caller = Caller(self.syntax, offload_sync=self.mode == "inline")
+        self._context_cls: type[SpiderContext] | type[SyncSpiderContext] = (
+            SpiderContext if self.syntax == "async" else SyncSpiderContext
+        )
         self.task_queue = task_queue
         self.request_queue = request_queue
         self.signals = signals or SignalManager()
@@ -130,44 +167,6 @@ class CrawlerEngine:
         )
         self._apply_settings(resolved, settings, "engine settings")
         return resolved
-
-    def _resolve_execution_mode(self) -> ExecutionMode:
-        mode = getattr(self.spider_cls, "execution_mode", None)
-        if mode not in ("inline", "async", "thread", "process"):
-            raise ConfigError(
-                f"{self.spider_cls.__name__}.execution_mode must be one of "
-                "'inline', 'async', 'thread' or 'process'; got {mode!r}"
-            )
-        return cast("ExecutionMode", mode)
-
-    def _validate_seed_mix(self) -> None:
-        start_requests = self.spider.start_requests
-        if getattr(start_requests, "__func__", None) is Spider.start_requests:
-            return
-        if not accepts_no_required_args(start_requests):
-            return
-        base_tasks = (
-            getattr(self.spider.start_tasks, "__func__", None) is Spider.start_tasks
-        )
-        if not base_tasks:
-            raise ConfigError(
-                "start_requests() without a task cannot consume Tasks produced "
-                "by a custom start_tasks(); implement start_requests(task, ctx) "
-                "or drop the custom start_tasks"
-            )
-
-    def _uses_seeded_requests(self) -> bool:
-        """Whether a zero-argument ``start_requests`` override supplies the seed.
-
-        In that style the override is the task source: ``start_urls`` and the
-        base ``start_tasks`` are not consumed, matching Scrapy's convention.
-        """
-
-        start_requests = self.spider.start_requests
-        if getattr(start_requests, "__func__", None) is Spider.start_requests:
-            return False
-        return accepts_no_required_args(start_requests)
-
 
     @staticmethod
     def _apply_settings(
@@ -213,7 +212,9 @@ class CrawlerEngine:
             try:
                 await self._call_open_spider()
                 spider_opened = True
-                await self.signals.send(SPIDER_OPENED, spider=self.spider)
+                await self.signals.send(
+                    SPIDER_OPENED, caller=self.caller, spider=self.spider
+                )
 
                 self._prepare_feed()
                 feed_ready = True
@@ -221,7 +222,6 @@ class CrawlerEngine:
                 self._request_queue = self._build_request_queue()
                 await self._task_queue.open()
                 await self._request_queue.open()
-                await self._seed_start_requests(self._request_queue)
                 seed_task = asyncio.create_task(
                     self._stream_tasks(
                         self._task_queue,
@@ -283,7 +283,12 @@ class CrawlerEngine:
                 await self._close_resources()
                 if feed_ready:
                     self._merge_feed()
-                await self.signals.send(SPIDER_CLOSED, spider=self.spider, stats=self.stats)
+                await self.signals.send(
+                    SPIDER_CLOSED,
+                    caller=self.caller,
+                    spider=self.spider,
+                    stats=self.stats,
+                )
             return self.stats.snapshot()
         finally:
             self._restore_signal_handlers()
@@ -336,6 +341,7 @@ class CrawlerEngine:
                     "STATS_EXPORTERS entries must define export(stats); "
                     f"got {exporter!r}"
                 )
+            self.caller.ensure(exporter.export)
         return exporters
 
     def _start_stats_task(self) -> asyncio.Task[None] | None:
@@ -375,7 +381,7 @@ class CrawlerEngine:
             return
         for name, pool in list(pools.items()):
             try:
-                info = await maybe_await(pool.stats())
+                info = await self.caller.call(pool.stats)
             except Exception:
                 logger.debug("failed to sample pool %s", name, exc_info=True)
                 continue
@@ -392,18 +398,22 @@ class CrawlerEngine:
         snapshot = self.stats.snapshot()
         for exporter in self._exporters:
             try:
-                await maybe_await(exporter.export(snapshot))
+                await self.caller.call(exporter.export, snapshot)
+            except SyntaxMismatch:
+                raise
             except Exception:
                 logger.exception(
                     "stats exporter %s failed", type(exporter).__name__
                 )
 
     async def _call_open_spider(self) -> None:
-        await maybe_await(self.spider.open_spider())
+        await self.caller.call(self.spider.open_spider)
 
     async def _call_close_spider(self, reason: str) -> None:
         try:
-            await maybe_await(self.spider.close_spider(reason))
+            await self.caller.call(self.spider.close_spider, reason)
+        except SyntaxMismatch:
+            raise
         except Exception:
             logger.exception("spider.close_spider failed")
 
@@ -415,26 +425,14 @@ class CrawlerEngine:
                 "start_resources(*, mode) and return the purser instance"
             )
 
-        hook = getattr(self.spider, "start_resources", None)
-        purser = None
-        if hook is not None:
-            purser = await maybe_await(hook(mode=self.mode))
+        purser = await self.caller.call(self.spider.start_resources, mode=self.mode)
 
         if purser is None:
-            if self.settings.purser_mode in ("embedded", "local"):
-                raise ConfigError(
-                    f"purser_mode={self.settings.purser_mode!r} requires "
-                    "start_resources to return a purser instance"
-                )
             return
 
-        validate_purser(
-            purser,
-            mode=self.mode,
-            purser_mode=self.settings.purser_mode,
-        )
+        validate_purser(purser, mode=self.mode, syntax=self.syntax)
         if not purser.started:
-            await maybe_await(purser.start())
+            await self.caller.call(purser.start)
         self.purser = purser
         self._purser_handoff = handoff_from(purser)
 
@@ -451,7 +449,7 @@ class CrawlerEngine:
             purser, self.purser = self.purser, None
             self._purser_handoff = None
             try:
-                await maybe_await(purser.close())
+                await self.caller.call(purser.close)
             except Exception:
                 logger.exception("purser.close() failed")
 
@@ -475,10 +473,15 @@ class CrawlerEngine:
                 deadline=manager.dict(),
                 owners=manager.dict(),
                 inflight_timeout=self.settings.inflight_timeout,
+                dedup=manager.dict(),
+                dedup_ttl=self.settings.task_dedup_ttl,
+                dedup_capacity=self.settings.task_dedup_capacity,
             )
         return MemoryTaskQueue(
             poll_interval=min(0.05, self.settings.claim_poll_interval),
             order=self.settings.queue_order,
+            dedup_ttl=self.settings.task_dedup_ttl,
+            dedup_capacity=self.settings.task_dedup_capacity,
         )
 
     def _build_request_queue(self) -> RequestQueue:
@@ -502,36 +505,8 @@ class CrawlerEngine:
             )
         return make_request_queue(self.settings)
 
-    async def _seed_start_requests(self, queue: RequestQueue) -> None:
-        start_requests = self.spider.start_requests
-        if getattr(start_requests, "__func__", None) is Spider.start_requests:
-            # The base implementation builds requests per task from start_tasks.
-            return
-
-        if not accepts_no_required_args(start_requests):
-            # A task-oriented override needs a Task; nothing to seed here.
-            return
-        async for result in iter_results(start_requests()):
-            if not isinstance(result, Request):
-                raise TypeError(
-                    "start_requests() without a task must yield Request objects, "
-                    f"got {type(result)!r}"
-                )
-            await queue.put(result)
-
-    async def _stream_tasks(
-        self,
-        queue: TaskQueue,
-        seeding_done: Any,
-        stop_event: Any,
-    ) -> None:
-        if self._uses_seeded_requests():
-            # The zero-argument override already seeded ``start_requests``;
-            # tasks from ``start_urls``/``start_tasks`` would re-run it.
-            seeding_done.set()
-            return
-
-        ctx = SpiderContext(
+    def _seed_context(self) -> SpiderContext | SyncSpiderContext:
+        return self._context_cls(
             spider=self.spider,
             settings=self.settings,
             session=None,
@@ -542,15 +517,26 @@ class CrawlerEngine:
             runtime=None,
             downloader=None,
         )
+
+    async def _stream_tasks(
+        self,
+        queue: TaskQueue,
+        seeding_done: Any,
+        stop_event: Any,
+    ) -> None:
+        ctx = self._seed_context()
         watermark = int(self.settings.task_seed_high_watermark)
         produced = 0
         try:
-            results = await call_maybe_ctx(self.spider.start_tasks, ctx)
-            async for result in iter_results(results):
+            results = self.caller.results(
+                self.spider.start_tasks, ctx=ctx, ctx_leading=True
+            )
+            async for result in results:
                 if stop_event.is_set():
                     return
                 if isinstance(result, Task):
-                    await queue.put(result)
+                    if not await queue.put(result):
+                        self.stats.inc("task_filtered")
                 elif isinstance(result, Request):
                     raise TypeError(
                         "start_tasks must yield Task objects; build Requests in "
@@ -622,7 +608,7 @@ class CrawlerEngine:
             return await self._run_threads(task_queue, request_queue)
 
         stop_event = self._run_stop
-        count = 1 if self.mode == "inline" else self.settings.workers
+        count = self.settings.workers
         # Workers share one event loop here, so a single throttle enforces
         # per-domain limits across them; other modes get a coordinator too.
         self._throttle = InLoopThrottle(self.settings)
@@ -693,13 +679,13 @@ class CrawlerEngine:
         request_queue: RequestQueue,
         worker_id: str,
         external_stop: Any = None,
-        spider: Spider | None = None,
+        spider: SpiderInstance | None = None,
         throttle: Any = None,
     ) -> WorkerRuntime:
         if spider is None:
             spider = self.spider_cls(**self.spider_args)
         spider.settings = self.settings
-        shared = self.mode in ("inline", "async")
+        shared = self.mode in ("inline", "thread")
         return WorkerRuntime(
             spider=spider,
             settings=self.settings,
@@ -711,6 +697,7 @@ class CrawlerEngine:
             signals=self.signals,
             stats=self.stats,
             external_stop=external_stop,
+            caller=Caller(self.syntax, offload_sync=self.mode == "inline"),
             normalize_callbacks=self.mode in ("thread", "process"),
             seeding_done=self._seeding_done,
             throttle=throttle,
@@ -721,9 +708,6 @@ class CrawlerEngine:
         task_queue: TaskQueue,
         request_queue: RequestQueue,
     ) -> str | None:
-        if self.settings.purser_mode == "embedded":
-            raise ConfigError("process mode cannot use an embedded purser; use local or off")
-
         ctx = cast(
             "multiprocessing.context.DefaultContext",
             multiprocessing.get_context(self.settings.mp_start_method),
@@ -958,6 +942,7 @@ def run_process_worker(config: dict[str, Any], index: int) -> None:
                 worker_id=f"{settings.name}-proc-{os.getpid()}-{index}",
                 stats=stats,
                 external_stop=config["stop_event"],
+                caller=Caller(spider.syntax),
                 normalize_callbacks=True,
                 seeding_done=config.get("seeding_done"),
                 throttle=throttle,

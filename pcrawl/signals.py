@@ -5,7 +5,8 @@ from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
 
-from .utils import maybe_await
+from .exceptions import SyntaxMismatch
+from .utils import Caller
 
 logger = logging.getLogger("pcrawl.signals")
 
@@ -37,9 +38,11 @@ class SignalManager:
         if handler in self._handlers[signal]:
             self._handlers[signal].remove(handler)
 
-    async def send(self, signal: str, **kwargs: Any) -> None:
+    async def send(self, signal: str, *, caller: Caller, **kwargs: Any) -> None:
         for handler in list(self._handlers.get(signal, ())):
             try:
-                await maybe_await(handler(**kwargs))
+                await caller.call(handler, kwargs=kwargs)
+            except SyntaxMismatch:
+                raise
             except Exception:
                 logger.exception("signal handler failed: %s", signal)

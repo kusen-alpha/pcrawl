@@ -97,30 +97,49 @@ def quota_outcome() -> Any:
     return _purser().UsageOutcome.QUOTA_EXHAUSTED
 
 
-def validate_purser(purser: Any, *, mode: str, purser_mode: str) -> None:
-    """Reject a purser object that cannot serve this execution mode."""
+_PURSER_MATRIX: dict[tuple[str, str], tuple[str, ...]] = {
+    ("async", "inline"): ("Purser",),
+    ("sync", "inline"): ("SyncPurser", "SyncThreadPurser"),
+    ("async", "thread"): ("ThreadPurser",),
+    ("sync", "thread"): ("SyncThreadPurser",),
+    ("async", "process"): ("ProcessPurser",),
+    ("sync", "process"): ("SyncProcessPurser",),
+}
+
+
+def _purser_family(purser: Any, module: Any) -> str | None:
+    """Classify a purser facade; ``SyncThreadPurser`` must win over its base."""
+
+    checks = (
+        ("SyncProcessPurser", getattr(module, "SyncProcessPurser", None)),
+        ("ProcessPurser", getattr(module, "ProcessPurser", None)),
+        ("SyncThreadPurser", getattr(module, "SyncThreadPurser", None)),
+        ("ThreadPurser", getattr(module, "ThreadPurser", None)),
+        ("SyncPurser", getattr(module, "SyncPurser", None)),
+        ("Purser", getattr(module, "Purser", None)),
+    )
+    for name, cls in checks:
+        if cls is not None and isinstance(purser, cls):
+            return name
+    return None
+
+
+def validate_purser(purser: Any, *, mode: str, syntax: str) -> None:
+    """Reject a purser facade that does not match the (syntax, mode) cell."""
 
     module = _purser()
-    embedded = isinstance(purser, module.EmbeddedPurser)
-    process = isinstance(purser, (module.ProcessPurser, module.SyncProcessPurser))
-    if not (embedded or process):
+    family = _purser_family(purser, module)
+    if family is None:
         raise ConfigError(
-            "start_resources must return an EmbeddedPurser, a ProcessPurser, "
-            f"a SyncProcessPurser or None; got {type(purser).__name__}"
+            "start_resources must return a purser facade or None; "
+            f"got {type(purser).__name__}"
         )
-    if embedded and mode in ("thread", "process"):
+    expected = _PURSER_MATRIX[(syntax, mode)]
+    if family not in expected:
         raise ConfigError(
-            f"{mode} mode cannot share an EmbeddedPurser across workers; "
-            "return a ProcessPurser instead"
+            f"{syntax} syntax in {mode} mode expects "
+            f"{' or '.join(expected)}; start_resources returned {family}"
         )
-    if purser_mode == "off":
-        raise ConfigError(
-            "purser_mode='off' forbids start_resources from returning a purser"
-        )
-    if purser_mode == "embedded" and not embedded:
-        raise ConfigError("purser_mode='embedded' expects an EmbeddedPurser")
-    if purser_mode == "local" and not process:
-        raise ConfigError("purser_mode='local' expects a ProcessPurser")
 
 
 def handoff_from(purser: Any) -> PurserHandoff | None:
@@ -169,7 +188,7 @@ def scheduler_address(purser: Any) -> str | None:
     return str(address.to_env())
 
 
-def open_worker_purser(
+async def open_worker_purser(
     address: str,
     resource_types: Mapping[str, type] | None,
     pools: Mapping[str, str] | None,
@@ -178,13 +197,20 @@ def open_worker_purser(
     """Attach this process to the scheduler and track every parent pool."""
 
     module = _purser()
-    factory = module.SyncProcessPurser if sync else module.ProcessPurser
-    handle = factory.worker(
+    if sync:
+        handle = module.SyncProcessPurser.worker(
+            address=address,
+            resource_types=dict(resource_types or {}),
+        )
+        for name, kind in (pools or {}).items():
+            handle.ensure_pool(name, kind)
+        return handle
+    handle = module.ProcessPurser.worker(
         address=address,
         resource_types=dict(resource_types or {}),
     )
     for name, kind in (pools or {}).items():
-        handle.ensure_pool(name, kind)
+        await handle.ensure_pool(name, kind)
     return handle
 
 

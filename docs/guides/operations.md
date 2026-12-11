@@ -9,8 +9,8 @@
 ```bash
 pcrawl crawl my-spider \
   --settings-module myproject.settings \
+  --mode thread \
   --workers 4 \
-  --purser auto \
   -s DOWNLOAD_TIMEOUT=15 \
   --loglevel INFO \
   --json
@@ -50,7 +50,7 @@ if __name__ == "__main__":
 from pcrawl import CloseSpider
 
 
-def parse(self, response, ctx):
+async def parse(self, response, ctx=None):
     if response.status == 401:
         raise CloseSpider("auth_expired")
     yield Item(url=response.url)
@@ -62,7 +62,7 @@ def parse(self, response, ctx):
 
 1. 当前 runtime 记录 `close_reason`，停止领取新工作；
 2. `close_session(ctx, reason)` 被调用，会话租约释放；
-3. `thread` / `async` 的所有 runtime 退出，退出前把仍在途的 claim 显式 `nack`；
+3. `inline` / `thread` 的所有 runtime 退出，退出前把仍在途的 claim 显式 `nack`；
 4. `process` 模式设置共享 stop event，supervisor 等待子进程；
 5. 超过 `shutdown_timeout` 仍未退出的子进程被 `terminate()`；
 6. 父进程调用一次 `close_spider(reason)`，关闭队列与资源，发送 `SPIDER_CLOSED`，并做最后一次统计导出。
@@ -134,10 +134,10 @@ def parse(self, response, ctx):
 - 资源池参数不经过 `Settings`：在 `start_resources` 里直接 `create_pool(..., wait_timeout=...)`；单次 `acquire` 可用 `AcquireRequest(timeout=...)` 覆盖等待上限。
 - 池暂无资源时抛 purser 的 `PoolEmpty` / `PoolExhausted` / `QuotaExceeded` / `NoSuitableResource`，worker 等待 0.5 秒后重试打开会话，最多 `RESOURCE_RETRIES` 次；超过后 worker 退出。若运行结束时队列仍有未完成条目，`run()` 抛 `ResourceUnavailable`，不会误报 `finished`。
 - 租约续租由 purser 负责（TTL、心跳、`use_limit` 判定都在池内）；租约丢失抛 `LeaseLost` / `LeaseExpired` / `LeaseRevoked`，worker 回收会话并在当前条目上重试。
-- 不想打断当前条目时调用 `await ctx.invalidate(outcome)`：当前 task/request 收尾后关闭会话并重新 `open_session`。
+- 不想打断当前条目时调用 `ctx.invalidate(outcome)`（异步上下文 `await`，同步上下文直接调用）：当前 task/request 收尾后关闭会话并重新 `open_session`。
 - 自定义资源类（adapter 的 `resource_class`）必须可从 `module:qualname` 导入；无法导入时 worker 只记录 warning，该 kind 的租约按基础 `Resource` 还原，此时只保证 `payload` 可用。
-- 长阻塞的同步浏览器操作应放进 `asyncio.to_thread`，避免阻塞 worker 事件循环。
-- 显式 `PURSER_MODE="embedded"` 不能用于 `thread` / `process`，启动时会报 `ConfigError`。
+- 异步蜘蛛里长阻塞的同步操作应放进 `asyncio.to_thread`，避免阻塞 worker 事件循环；阻塞语法的钩子本来就在线程池或 worker 线程上执行，不受这个约束。
+- `start_resources` 返回的门面必须匹配 (语法, 模式) 矩阵，见 [资源会话](resources.md#facade-matrix)。
 
 ## 进程 supervisor
 

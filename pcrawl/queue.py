@@ -14,7 +14,7 @@ from .exceptions import ConfigError
 from .http import Request
 from .settings import Settings
 from .task import Task
-from .utils import request_fingerprint
+from .utils import request_fingerprint, task_fingerprint
 
 logger = logging.getLogger("pcrawl.queue")
 
@@ -60,6 +60,18 @@ def _dedup_accept(
     return True
 
 
+def _task_dedup_accept(
+    dedup: Any,
+    task: Task,
+    ttl: float,
+    capacity: int,
+    now: float,
+) -> bool:
+    if ttl <= 0 or task.dont_filter:
+        return True
+    return _dedup_accept(dedup, task_fingerprint(task), ttl, capacity, now=now)
+
+
 class TaskQueue(ABC):
     @abstractmethod
     async def open(self) -> None:
@@ -70,8 +82,8 @@ class TaskQueue(ABC):
         ...
 
     @abstractmethod
-    async def put(self, task: Task) -> None:
-        ...
+    async def put(self, task: Task) -> bool:
+        """Queue a task; return ``False`` when it is a duplicate."""
 
     @abstractmethod
     async def claim(self, routes: set[str] | None = None, timeout: float = 0.0) -> Task | None:
@@ -412,7 +424,13 @@ class MemoryTaskQueue(_OrderedStore, TaskQueue):
     runs its own event loop and waiting claims are woken by ``put``/``nack``.
     """
 
-    def __init__(self, poll_interval: float = 0.05, order: str = "fifo") -> None:
+    def __init__(
+        self,
+        poll_interval: float = 0.05,
+        order: str = "fifo",
+        dedup_ttl: float = 0.0,
+        dedup_capacity: int = 1_000_000,
+    ) -> None:
         condition = threading.Condition()
         super().__init__(
             ready=[],
@@ -426,6 +444,9 @@ class MemoryTaskQueue(_OrderedStore, TaskQueue):
             priority_of=_task_priority,
         )
         self._condition = condition
+        self._dedup: dict[str, float] = {}
+        self._dedup_ttl = max(0.0, float(dedup_ttl))
+        self._dedup_capacity = max(0, int(dedup_capacity))
 
     async def open(self) -> None:
         return None
@@ -433,10 +454,19 @@ class MemoryTaskQueue(_OrderedStore, TaskQueue):
     async def close(self) -> None:
         return None
 
-    async def put(self, task: Task) -> None:
+    async def put(self, task: Task) -> bool:
         with self._condition:
+            if not _task_dedup_accept(
+                self._dedup,
+                task,
+                self._dedup_ttl,
+                self._dedup_capacity,
+                time.monotonic(),
+            ):
+                return False
             self._append_locked(task)
             self._condition.notify_all()
+            return True
 
     def _claim_blocking(self, routes: set[str] | None, deadline: float) -> Task | None:
         with self._condition:
@@ -502,6 +532,9 @@ class SharedMemoryTaskQueue(_OrderedStore, TaskQueue):
         deadline: Any = None,
         owners: Any = None,
         inflight_timeout: float = 0.0,
+        dedup: Any = None,
+        dedup_ttl: float = 0.0,
+        dedup_capacity: int = 1_000_000,
     ) -> None:
         super().__init__(
             ready=tasks,
@@ -521,6 +554,9 @@ class SharedMemoryTaskQueue(_OrderedStore, TaskQueue):
             inflight_timeout=inflight_timeout,
             label="task",
         )
+        self._dedup = dedup if dedup is not None else {}
+        self._dedup_ttl = max(0.0, float(dedup_ttl))
+        self._dedup_capacity = max(0, int(dedup_capacity))
         self._claims = [0]
 
     def _note_claim_locked(self) -> None:
@@ -536,9 +572,18 @@ class SharedMemoryTaskQueue(_OrderedStore, TaskQueue):
         """Stamp this worker's identity on claims for crash recovery."""
         self._inflight.owner = owner
 
-    async def put(self, task: Task) -> None:
+    async def put(self, task: Task) -> bool:
         with self._lock:
+            if not _task_dedup_accept(
+                self._dedup,
+                task,
+                self._dedup_ttl,
+                self._dedup_capacity,
+                time.time(),
+            ):
+                return False
             self._append_locked(task.to_dict())
+            return True
 
     async def claim(self, routes: set[str] | None = None, timeout: float = 0.0) -> Task | None:
         return await _claim_shared(self, routes, timeout, Task.from_dict)
@@ -823,6 +868,9 @@ def shared_task_queue_config(task_queue: SharedMemoryTaskQueue) -> dict[str, Any
         "order": task_queue._order,
         "poll_interval": task_queue._poll_interval,
         "inflight_timeout": task_queue._inflight.inflight_timeout,
+        "dedup": task_queue._dedup,
+        "dedup_ttl": task_queue._dedup_ttl,
+        "dedup_capacity": task_queue._dedup_capacity,
     }
 
 
@@ -858,6 +906,9 @@ def task_queue_from_config(config: dict[str, Any]) -> TaskQueue:
             owners=config.get("owners"),
             poll_interval=config.get("poll_interval", 0.05),
             inflight_timeout=config.get("inflight_timeout", 0.0),
+            dedup=config.get("dedup"),
+            dedup_ttl=config.get("dedup_ttl", 0.0),
+            dedup_capacity=config.get("dedup_capacity", 1_000_000),
         )
     raise ConfigError(f"unknown process queue config: {kind!r}")
 

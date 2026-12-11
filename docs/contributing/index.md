@@ -26,11 +26,12 @@ pip install -e .[dev]
 ## 代码约定
 
 - 目标 Python 3.10，行宽 100；
-- 公开接口保持同步/异步都可调用，使用现有 `maybe_await` / `call_*` 辅助函数；
+- 语法与模式保持正交：钩子形态由 `Spider` / `SyncSpider` 基类决定，执行模式只来自 `CrawlerEngine(mode=...)` 与 CLI `--mode`；
+- 框架调用用户代码统一走 `utils.Caller`，只保留 `ctx` / `context` 一层参数嗅探；不要重新引入 `maybe_await` 式的双态辅助；
 - 新增配置项必须进入 `Settings` 字段并补 `validate()`，Scrapy 别名按需加入 `_ALIASES`；
-- 资源池统一在 `start_resources(*, mode)` 中通过 purser 原生 API 创建；`Task` / `Request` 只携带可序列化字段；
+- 资源池统一在 `start_resources(*, mode)` 中通过 purser 原生 API 创建，门面矩阵见 `purser_support.py`；`Task` / `Request` 只携带可序列化字段；
 - 进程模式新增的类必须可在模块顶层导入（`spawn` 会重新导入）；
-- 不改变 `execution_mode` 的来源，也不新增覆盖它的配置。
+- 不新增覆盖执行模式的配置，也不给已退役的语法/门面保留别名。
 
 ## 改动范围
 

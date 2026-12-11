@@ -5,7 +5,8 @@
 | 文件 | 覆盖 |
 | --- | --- |
 | `tests/test_settings.py` | 分层、别名、显式值与校验 |
-| `tests/test_engine.py` | 四种模式、双队列、回调、关闭、purser 会话 |
+| `tests/test_engine.py` | 语法 × 模式矩阵、双队列、回调、关闭、purser 门面校验 |
+| `tests/test_spider_contract.py` | 双上下文字段对齐、`Caller` 语法约束、`SyncSpider` 跨模式与 inline 线程卸载 |
 | `tests/test_queue_hardening.py` | 内存/共享内存队列的延迟 nack、心跳延期、超时回收、按 owner 回收、请求去重 |
 | `tests/test_reliability.py` | 会话 Cookie、robots.txt、统计导出、丢弃钩子与信号、SIGINT 优雅关闭、崩溃恢复、按域名并发上限 |
 | `tests/test_worker_supervisor.py` | 进程崩溃抛 `WorkerError`、按重启上限恢复 |
@@ -53,26 +54,29 @@ pythonpath = [".", "../purser"]
 `spawn` 要求目标类可导入，因此：
 
 - Spider 类放在模块顶层（通常 `tests/helpers.py`）；
-- 不要在测试函数内定义 `MultiProcessSpider` 子类；
+- 不要在测试函数内定义 `Spider` 子类；
+- 用 `CrawlerEngine(SpiderCls, mode="process")` 选择进程模式，而不是继承特殊的蜘蛛类；
 - 使用小 `count` 和短 `idle_timeout`，避免测试等待；
 - 需要验证子进程行为时，断言父进程可见的 `Stats` 与 `engine` 状态。
 
 ```python
 # tests/helpers.py
-class ProcessItemSpider(MultiProcessSpider):
+class ProcessItemSpider(Spider):
     count = 12
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(self.count):
             yield Task(payload={"index": index})
 
-    def start_requests(self, task, ctx):
+    async def start_requests(self, task, ctx=None):
         yield Item(index=task.payload["index"], worker=ctx.worker_id)
 ```
 
 ```python
 def test_process_mode_uses_shared_memory_queue_and_aggregates_stats():
-    stats = CrawlerEngine(ProcessItemSpider, _fast_settings(workers=2)).run()
+    stats = CrawlerEngine(
+        ProcessItemSpider, _fast_settings(workers=2), mode="process"
+    ).run()
 
     assert stats["task_received"] == ProcessItemSpider.count
     assert stats["item_scraped"] == ProcessItemSpider.count
@@ -132,15 +136,18 @@ mkdocs build --strict
 
 修改 runtime / engine 时至少验证：
 
-- [ ] 不实现 `start_resources` 或返回 `None`（`auto`）时不启动 purser；
-- [ ] 显式 `embedded` / `local` 却返回 `None` 会报 `ConfigError`；
-- [ ] `async` 模式并发与回调正常；
+- [ ] 不实现 `start_resources` 或返回 `None` 时不启动 purser；
+- [ ] `async` / `sync` 两种语法在 `inline`、`thread`、`process` 下都能跑通，含 `workers>1`；
+- [ ] `inline` + `SyncSpider` 的钩子经 `asyncio.to_thread` 离开事件循环；
+- [ ] `thread` / `process` 下 `SyncSpider` 钩子在 worker 线程/进程直接执行；
+- [ ] 类创建期混用语法报 `TypeError`，引擎启动期复核报 `ConfigError`；
+- [ ] 门面矩阵按格拒绝（`expects Purser` / `expects ThreadPurser` / `expects SyncPurser` 等）；
 - [ ] `thread` 模式每个 worker 独立 Spider，`start_requests` / `parse` 的 `self` 不是父实例；
 - [ ] `thread` 模式下跨线程入队的请求回调绑定到执行 worker；
 - [ ] `thread` 的类/路径组件按 worker 实例化，显式实例共享符合文档；
 - [ ] `process` 模式能导入 Spider、统计能汇总；
-- [ ] `purser_mode="off"` 时 `start_resources` 返回 purser 会报 `ConfigError`；
-- [ ] `embedded` + `thread/process` 会报 `ConfigError`；
+- [ ] 回调 / errback / 中间件 / 管道 / 导出器 / 信号接收器双向混用语法时抛 `SyntaxMismatch`；
+- [ ] `sync` 回调返回 awaitable 时抛 `ConfigError`；
 - [ ] `CloseSpider` 的 reason 能传到 `close_spider`；
 - [ ] 在途条目按 `INFLIGHT_TIMEOUT` 回收，owner 已死亡时由 `requeue_owner` 立即回收；
 - [ ] worker 崩溃后按 `worker_restart_limit` 重启，超过上限抛 `WorkerError`；

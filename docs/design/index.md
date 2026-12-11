@@ -16,7 +16,8 @@
 | Scrapy 形状、低学习成本 | `start_requests` / `parse` / `Request` / `Response` / 中间件 / Pipeline |
 | 任务与请求分离 | `Task` 只存业务字段，HTTP 工作全部在 `Request` |
 | 资源与采集解耦 | pcrawl 托管 purser 租约，不定义账号、浏览器、代理对象 |
-| 模式可切换 | 同一份 Spider 声明可在 inline/async/thread/process 运行 |
+| 模式可切换 | 同一份 Spider 可在 inline / thread / process 运行，切换不改业务代码 |
+| 语法可选 | `Spider` 写异步钩子，`SyncSpider` 写阻塞钩子，能力对等 |
 | 无资源也能用 | 不实现 `start_resources` 时不启动 purser，不依赖它 |
 | 可运维 | 双队列、in-flight 心跳与超时回收、统计与信号、显式关闭流程 |
 
@@ -31,10 +32,10 @@
 
 ## 核心不变量
 
-1. `execution_mode` 只由 Spider 类决定，配置不能覆盖；
+1. 语法只由基类决定（`Spider` / `SyncSpider`），模式只由 `CrawlerEngine(mode=...)` / `--mode` 决定，没有任何配置能覆盖两者；
 2. 资源只存在于 purser 与 Spider 代码中，`Task` / `Request` 不携带资源；
 3. 不实现 `start_resources` 或返回 `None` 时不会启动 purser；
-4. `purser_mode` 与返回值 / 执行模式不匹配时启动失败，而不是静默降级；
+4. `start_resources` 返回的门面与 (语法, 模式) 不匹配时启动失败，而不是静默降级；
 5. 会话租约由 Spider 在 `open_session(ctx)` 中通过 purser 原生 API 获取，框架在 `close_session` 之后统一释放；没有请求级租约；
 6. `process` 模式的 Spider、资源类、回调必须可导入；
 7. 队列只做存储，重试与优先级策略在 runtime；

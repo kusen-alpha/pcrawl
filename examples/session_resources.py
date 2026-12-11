@@ -1,33 +1,38 @@
 from __future__ import annotations
 
-from purser import AcquireRequest, EmbeddedPurser, ProcessPurser
+from purser import AcquireRequest, ProcessPurser, Purser, ThreadPurser
 
-from pcrawl import AsyncSpider, Item, Settings, Task
+from pcrawl import Item, Settings, Spider, Task
 
 
-class AccountSessionSpider(AsyncSpider):
+class AccountSessionSpider(Spider):
     """Native purser session-resource example.
 
-    ``start_resources`` gets the execution mode and returns the purser facade
-    the engine should own: ``EmbeddedPurser`` for inline/async runs and a local
-    ``ProcessPurser`` when workers live in other threads or processes. Inside a
-    session the spider talks to the pool exactly like standalone purser:
-    ``ctx.purser.pool(name).acquire(...)`` and ``lease.release(...)``.
+    ``start_resources`` gets the execution mode and returns the facade the
+    engine should own: ``Purser`` for inline runs, ``ThreadPurser`` for thread
+    runs and a local ``ProcessPurser`` for process runs. Inside a session the
+    spider talks to the pool exactly like standalone purser:
+    ``await ctx.purser.get_pool(name)`` then ``pool.acquire(...)``.
     """
 
     name = "account-session"
     custom_settings = Settings(workers=2, resource_retries=5)
 
     async def start_resources(self, *, mode):
-        ps = EmbeddedPurser() if mode in ("inline", "async") else ProcessPurser()
-        ps.create_pool(
+        if mode == "inline":
+            ps = Purser()
+        elif mode == "thread":
+            ps = ThreadPurser()
+        else:
+            ps = ProcessPurser()
+        pool = await ps.create_pool(
             "account",
             "account",
             acquire_mode="lease",
             max_slots=1,
             wait_timeout=30,
         )
-        await ps.pool("account").upsert(
+        await pool.upsert(
             [
                 {"id": "acct-1", "username": "user-1", "password": "secret-1"},
                 {"id": "acct-2", "username": "user-2", "password": "secret-2"},
@@ -36,14 +41,13 @@ class AccountSessionSpider(AsyncSpider):
         )
         return ps
 
-    def start_tasks(self):
+    async def start_tasks(self, ctx=None):
         for index in range(6):
             yield Task(payload={"query": f"item-{index}"})
 
     async def open_session(self, ctx):
-        lease = await ctx.purser.pool("account").acquire(
-            AcquireRequest(use_limit=10, timeout=30)
-        )
+        pool = await ctx.purser.get_pool("account")
+        lease = await pool.acquire(AcquireRequest(use_limit=10, timeout=30))
         ctx.session.leases["account"] = lease
         ctx.session.user["account"] = lease.payload
 
@@ -55,5 +59,5 @@ class AccountSessionSpider(AsyncSpider):
             session_id=ctx.session.id,
         )
 
-    def close_session(self, ctx, reason):
+    async def close_session(self, ctx, reason):
         ctx.session.user.clear()

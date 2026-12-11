@@ -1,8 +1,10 @@
 """pcrawl: a small Scrapy-inspired crawler runtime with purser leases.
 
 The public surface is intentionally small. A spider subclasses :class:`Spider`
-and is executed by :class:`CrawlerEngine`; browser, account and proxy objects
-remain user-owned inside ``open_session``/``close_session``. Resource pools are
+(async hooks) or :class:`SyncSpider` (blocking hooks) and is executed by
+:class:`CrawlerEngine`, which takes the execution mode (``inline``, ``thread``
+or ``process``) as an argument. Browser, account and proxy objects remain
+user-owned inside ``open_session``/``close_session``. Resource pools are
 standard purser objects created by ``start_resources``.
 """
 
@@ -14,6 +16,7 @@ from .exceptions import (
     PcrawlError,
     QueueError,
     ResourceUnavailable,
+    SyntaxMismatch,
     UsageError,
     WorkerError,
 )
@@ -56,11 +59,10 @@ from .signals import (
     SignalManager,
 )
 from .spider import (
-    AsyncSpider,
-    MultiProcessSpider,
-    MultiThreadSpider,
     Spider,
     SpiderContext,
+    SyncSpider,
+    SyncSpiderContext,
 )
 from .stats import Stats
 from .task import Task
@@ -83,7 +85,6 @@ __all__ = [
     "TASK_SUCCEEDED",
     "WORKER_STARTED",
     "WORKER_STOPPED",
-    "AsyncSpider",
     "CloseSpider",
     "ConfigError",
     "CrawlerEngine",
@@ -95,8 +96,6 @@ __all__ = [
     "LogFormatter",
     "MemoryRequestQueue",
     "MemoryTaskQueue",
-    "MultiProcessSpider",
-    "MultiThreadSpider",
     "PcrawlError",
     "QueueError",
     "Request",
@@ -114,6 +113,9 @@ __all__ = [
     "SpiderMiddleware",
     "Stats",
     "StatsExporter",
+    "SyncSpider",
+    "SyncSpiderContext",
+    "SyntaxMismatch",
     "Task",
     "TaskQueue",
     "UsageError",
