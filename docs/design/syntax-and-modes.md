@@ -47,6 +47,8 @@
 
 `ctx` 是唯一可省略的形参：hook 不声明 `ctx`（或 `context`）时框架不传。除此之外不接受其他调用形态——零参数 `start_requests` 种子形态已删除，种子只走 `start_tasks`。
 
+`start_tasks` 在父进程执行一次，拿到的是 seed 上下文：`ctx.session` 与 `ctx.downloader` 均为 `None`，不能使用登录态浏览器。需要会话的任务发现放在 `start_requests(task, ctx)`（在 worker 会话内执行）；"在 worker 内取种子" 的钩子属于后续设计变更，当前不提供。
+
 ### ctx
 
 | | `SpiderContext` | `SyncSpiderContext` |

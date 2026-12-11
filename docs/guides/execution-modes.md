@@ -13,7 +13,7 @@
 | `thread` | `workers` 个 OS 线程，每线程独立事件循环 | 进程内队列，线程间共享 |
 | `process` | `workers` 个长驻子进程 + supervisor | `multiprocessing.Manager` 共享内存队列 |
 
-`inline` 的 `workers=1` 是最小形态；`workers>1` 在同一个事件循环里并发多个 runtime。`inline` 描述 worker 载体而不是线程数：阻塞语法在 `inline` 下通过 `asyncio.to_thread` 离开事件循环。
+`inline` 的 `workers=1` 是最小形态；`workers>1` 在同一个事件循环里并发多个 runtime。`inline` 描述 worker 载体而不是线程数：阻塞语法在 `inline` 下通过 `asyncio.to_thread` 离开事件循环。任一 worker 抛出未处理异常时，引擎置停止标志、等其余 worker 优雅收尾后重新抛出首个异常。
 
 ```python
 from pcrawl import CrawlerEngine, Spider
@@ -69,6 +69,8 @@ class BlockingSpider(SyncSpider):
 - 每个线程在启动时创建自己的 Spider 实例；Spider 属性是 worker 本地状态，跨会话/任务保留但不会跨线程共享。`ctx.session.user` 是会话本地状态。
 - `open_spider` / `close_spider` / `start_tasks` 在父实例执行一次；`open_session`、`start_requests(task, ctx)`、`parse` 和组件使用执行 worker 的实例。
 - 绑定方法回调会在 claim 时重绑定到执行 worker；跨 worker 的回调优先使用 Spider 方法名、模块级函数或字符串，避免 lambda/闭包捕获原 worker 状态。
+- 阻塞语法（`SyncSpider`）的钩子在该 worker 的独立线程里执行，不占用它的事件循环；同一 worker 仍按顺序处理任务。
+- 任一 worker 抛出未处理异常时，引擎先置停止标志让其余 worker 有序退出，再重新抛出首个异常，不会留下后台线程继续领取条目。
 - purser 门面与爬虫同进程：资源账本不再跨进程隔离，适合需要复用同一内存对象、但不想多进程序列化成本的场景。
 
 ## process
@@ -77,9 +79,10 @@ class BlockingSpider(SyncSpider):
 - 每个子进程创建自己的 Spider 实例；`open_spider` / `close_spider` 只在父实例执行一次，worker 初始化放 `open_session`。
 - 与 thread 一样采用 worker 级隔离；一个 Task 派生出的 Request 可以落到其他进程。
 - 任务与请求队列是父进程用 `multiprocessing.Manager` 创建的共享内存队列（`SharedMemoryTaskQueue` / `SharedMemoryRequestQueue`），领取、ack、nack、心跳都跨进程生效；不依赖外部服务，也不支持跨机器分发。
-- 已领取条目带 `inflight_timeout` 截止时间（默认 `300.0` 秒），执行中的 worker 每 `inflight_timeout / 3`（至少 1 秒）心跳续期；未续期且未 ack 的条目会被重新入队。
+- 已领取条目带 `inflight_timeout` 截止时间（默认 `300.0` 秒），执行中的 worker 按 `max(0.05, inflight_timeout / 3)` 周期心跳续期；未续期且未 ack 的条目会被重新入队。
 - supervisor 检测到 worker 异常退出后，先按 owner 标记把它名下所有在途条目立即重新入队，再重启进程，因此崩溃恢复不必等待 `inflight_timeout` 到期。
-- supervisor 等待进程结束，超过 `shutdown_timeout` 后终止；异常退出的 worker 按 `worker_restart_limit` 原地重启（默认 `1` 次），耗尽后抛 `WorkerError`，详见 [运维](operations.md)。
+- supervisor 等待进程结束，超过 `shutdown_timeout` 后再给 5 秒宽限，仍未退出才 terminate；异常退出的 worker 按 `worker_restart_limit` 原地重启（默认 `1` 次），耗尽后抛 `WorkerError`，详见 [运维](operations.md)。
+- 子进程忽略 `SIGINT`：终端 Ctrl-C 由父进程收敛停止标志、等待子进程优雅退出并回收在途条目，避免子进程先被杀导致条目要等 `inflight_timeout`。
 
 ```python
 from pcrawl import CrawlerEngine, Spider, Settings

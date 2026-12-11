@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import importlib
 import json
 import logging
@@ -120,6 +121,7 @@ def _normalize_key(name: Any) -> str:
     return _ALIASES.get(key.upper(), key)
 
 
+@functools.lru_cache(maxsize=1)
 def _field_names() -> tuple[str, ...]:
     return tuple(
         item.name for item in fields(Settings) if not item.name.startswith("_")

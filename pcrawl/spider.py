@@ -205,6 +205,11 @@ class Spider(_SpiderBase):
         ``Task(payload={"url": url})``. Override this method to read tasks from
         a database, file, API, or any other source. Yield ``Task`` objects
         only; HTTP work belongs in ``start_requests(task, ctx)``.
+
+        This hook runs once in the parent process on a seed context whose
+        ``session`` and ``downloader`` are ``None``: it cannot use a logged-in
+        browser session. Task discovery that needs a session belongs in
+        ``start_requests(task, ctx)``, which runs inside a worker session.
         """
 
         for task in self._default_tasks():

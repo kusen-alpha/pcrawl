@@ -10,6 +10,43 @@ from urllib.parse import urljoin as _urljoin
 
 from .utils import serialize_callable
 
+# Single source of truth for the serialized Request shape.  ``to_dict``,
+# ``from_dict`` and ``copy`` all walk this tuple, so adding a field cannot
+# silently miss one of the three.
+_REQUEST_FIELDS: tuple[str, ...] = (
+    "id",
+    "url",
+    "method",
+    "headers",
+    "body",
+    "callback",
+    "errback",
+    "meta",
+    "cb_kwargs",
+    "priority",
+    "dont_filter",
+    "route",
+    "retries",
+    "max_retries",
+    "parent_task_id",
+)
+
+_REQUEST_COERCERS: dict[str, Callable[[Any], Any]] = {
+    "id": lambda value: str(value or uuid.uuid4().hex),
+    "method": lambda value: str(value or "GET"),
+    "headers": lambda value: dict(value or {}),
+    "callback": lambda value: value,
+    "errback": lambda value: value,
+    "meta": lambda value: dict(value or {}),
+    "cb_kwargs": lambda value: dict(value or {}),
+    "priority": lambda value: int(value or 0),
+    "dont_filter": bool,
+    "route": lambda value: str(value or ""),
+    "retries": lambda value: int(value or 0),
+    "max_retries": lambda value: value,
+    "parent_task_id": lambda value: value,
+}
+
 
 @dataclass
 class Request:
@@ -37,23 +74,10 @@ class Request:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def copy(self, **changes: Any) -> Request:
-        data: dict[str, Any] = {
-            "url": self.url,
-            "method": self.method,
-            "headers": dict(self.headers),
-            "body": self.body,
-            "callback": self.callback,
-            "errback": self.errback,
-            "meta": dict(self.meta),
-            "cb_kwargs": dict(self.cb_kwargs),
-            "priority": self.priority,
-            "dont_filter": self.dont_filter,
-            "route": self.route,
-            "retries": self.retries,
-            "max_retries": self.max_retries,
-            "parent_task_id": self.parent_task_id,
-            "id": self.id,
-        }
+        data: dict[str, Any] = {name: getattr(self, name) for name in _REQUEST_FIELDS}
+        data["headers"] = dict(self.headers)
+        data["meta"] = dict(self.meta)
+        data["cb_kwargs"] = dict(self.cb_kwargs)
         data.update(changes)
         return Request(**data)
 
@@ -63,47 +87,32 @@ class Request:
         if isinstance(body, bytes):
             body = base64.b64encode(body).decode("ascii")
             body_encoding = "base64"
-        return {
-            "id": self.id,
-            "url": self.url,
-            "method": self.method,
-            "headers": dict(self.headers),
-            "body": body,
-            "body_encoding": body_encoding,
-            "callback": serialize_callable(self.callback),
-            "errback": serialize_callable(self.errback),
-            "meta": dict(self.meta),
-            "cb_kwargs": dict(self.cb_kwargs),
-            "priority": self.priority,
-            "dont_filter": self.dont_filter,
-            "route": self.route,
-            "retries": self.retries,
-            "max_retries": self.max_retries,
-            "parent_task_id": self.parent_task_id,
-        }
+        data: dict[str, Any] = {name: getattr(self, name) for name in _REQUEST_FIELDS}
+        data["body"] = body
+        data["body_encoding"] = body_encoding
+        data["headers"] = dict(self.headers)
+        data["callback"] = serialize_callable(self.callback)
+        data["errback"] = serialize_callable(self.errback)
+        data["meta"] = dict(self.meta)
+        data["cb_kwargs"] = dict(self.cb_kwargs)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Request:
         body = data.get("body")
         if data.get("body_encoding") == "base64" and isinstance(body, str):
             body = base64.b64decode(body)
-        return cls(
-            url=str(data["url"]),
-            method=str(data.get("method") or "GET"),
-            headers=dict(data.get("headers") or {}),
-            body=body,
-            callback=data.get("callback"),
-            errback=data.get("errback"),
-            meta=dict(data.get("meta") or {}),
-            cb_kwargs=dict(data.get("cb_kwargs") or {}),
-            priority=int(data.get("priority") or 0),
-            dont_filter=bool(data.get("dont_filter")),
-            route=str(data.get("route") or ""),
-            retries=int(data.get("retries") or 0),
-            max_retries=data.get("max_retries"),
-            parent_task_id=data.get("parent_task_id") or data.get("task_id"),
-            id=str(data.get("id") or uuid.uuid4().hex),
-        )
+        fields: dict[str, Any] = {}
+        for name in _REQUEST_FIELDS:
+            if name == "url":
+                fields[name] = str(data[name])
+            elif name == "body":
+                fields[name] = body
+            elif name == "parent_task_id":
+                fields[name] = data.get("parent_task_id") or data.get("task_id")
+            else:
+                fields[name] = _REQUEST_COERCERS[name](data.get(name))
+        return cls(**fields)
 
 
 @dataclass
@@ -179,14 +188,12 @@ class Response:
         changes: dict[str, Any] = {
             "url": self.urljoin(str(url)),
             "callback": callback,
-            "meta": dict(self.request.meta),
-            "cb_kwargs": dict(self.request.cb_kwargs),
             "method": "GET",
-            "route": self.request.route,
-            "priority": self.request.priority,
+            "id": uuid.uuid4().hex,
+            "retries": 0,
         }
         changes.update(kwargs)
-        return Request(**changes)
+        return self.request.copy(**changes)
 
     def follow_all(
         self,

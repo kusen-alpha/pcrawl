@@ -23,6 +23,8 @@ class HttpDownloader:
     crawl; ``cookies`` is the active session's :class:`CookieJar`.
     """
 
+    _MAX_CLIENTS = 32
+
     def __init__(self, settings: Settings, throttle: Any = None) -> None:
         self.settings = settings
         self.throttle = throttle or InLoopThrottle(settings)
@@ -30,23 +32,29 @@ class HttpDownloader:
         self._caller = Caller("async")
         self._clients: dict[str | None, Any] = {}
 
-    def _client_for(self, request: Request) -> Any:
+    async def _client_for(self, request: Request) -> Any:
         import httpx
 
         proxy = request.meta.get("proxy")
         key = str(proxy) if proxy else None
-        client = self._clients.get(key)
-        if client is None:
-            options: dict[str, Any] = {
-                "follow_redirects": True,
-                "timeout": httpx.Timeout(self.settings.download_timeout),
-                "headers": {"User-Agent": self.settings.user_agent},
-                "trust_env": self.settings.trust_env,
-            }
-            if key is not None:
-                options["proxy"] = key
-            client = httpx.AsyncClient(**options)
+        client = self._clients.pop(key, None)
+        if client is not None:
             self._clients[key] = client
+            return client
+        options: dict[str, Any] = {
+            "follow_redirects": True,
+            "timeout": httpx.Timeout(self.settings.download_timeout),
+            "headers": {"User-Agent": self.settings.user_agent},
+            "trust_env": self.settings.trust_env,
+        }
+        if key is not None:
+            options["proxy"] = key
+        client = httpx.AsyncClient(**options)
+        self._clients[key] = client
+        while len(self._clients) > self._MAX_CLIENTS:
+            stale_key = next(iter(self._clients))
+            stale = self._clients.pop(stale_key)
+            await stale.aclose()
         return client
 
     @staticmethod
@@ -64,7 +72,7 @@ class HttpDownloader:
         return ()
 
     async def fetch(self, request: Request) -> Response:
-        client = self._client_for(request)
+        client = await self._client_for(request)
         headers = dict(request.headers)
         if self.cookies is not None:
             headers = self.cookies.apply(request.url, headers)

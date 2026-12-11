@@ -204,9 +204,23 @@ async def process_item(self, item, spider, ctx):
 | --- | --- | --- |
 | `inline` / `async` | 与引擎共享 | 与引擎共享 |
 | `thread` | 线程安全共享 | 与引擎共享，处理器可能并发执行 |
-| `process` | 子进程按周期发送增量，结束时合并到父进程 | **子进程内不调用父进程连接的处理器** |
+| `process` | 子进程按周期发送增量，结束时合并到父进程 | 子进程事件经上报通道回传父进程派发，载荷为可序列化摘要 |
 
-`process` 模式下 `SPIDER_OPENED` / `SPIDER_CLOSED` 仍在父进程触发；`WORKER_*`、`SESSION_*`、`TASK_*`、`REQUEST_*`、`ITEM_SCRAPED` 发生在子进程内，父进程注册的处理器收不到。需要跨进程观测时，使用日志、`StatsExporter` 或把事件写入外部系统，而不是依赖父进程的 `SignalManager`。
+`process` 模式下 `SPIDER_OPENED` / `SPIDER_CLOSED` 仍在父进程触发；`WORKER_*`、`SESSION_*`、`TASK_*`、`REQUEST_*`、`ITEM_SCRAPED` 在子进程产生后经上报通道回传，父进程的 `SignalManager` 重新派发。回传的载荷是可序列化摘要，而不是原始对象：
+
+| 参数 | 摘要形态 |
+| --- | --- |
+| `item` | `dict`（Item 的键值拷贝） |
+| `task` | `{"id", "route", "payload"}` |
+| `request` | `{"id", "url", "method", "route"}` |
+| `response` | `{"url", "status"}`；无响应时为 `None` |
+| `failure` | `{"request": {"id", "url"}, "exception": str \| None, "retries"}` |
+| `exception` | 改名为 `error`，值为 `"Type: message"` 字符串 |
+| `session` | worker id 字符串 |
+| `spider` | `repr()` 字符串（对象本身不跨进程） |
+| 标量（`worker_id` 等） | 原样传递 |
+
+因此跨进程的信号处理器应按摘要字段取值，例如 `on_request_failed(request: dict, response: dict | None, error: str | None, worker_id: str)`。回传是异步、尽力而为的：worker 正常退出时队列中的剩余事件会在 supervisor 收尾时派发完，但不要把它当成可靠审计日志。需要完整对象或强持久化时，使用日志、`StatsExporter` 或写入外部系统。
 
 ## 日志
 

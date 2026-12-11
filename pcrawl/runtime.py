@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import logging
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -57,7 +59,55 @@ from .utils import (
 
 logger = logging.getLogger("pcrawl.runtime")
 
+# The backpressure valve resumes production only after this many consecutive
+# polls show no claims landing: a single stalled sample can just be a worker
+# between claims, not a deadlock.
+_BACKPRESSURE_STABLE_ROUNDS = 3
+
 SpiderCtx = SpiderContext | SyncSpiderContext
+
+
+@dataclass
+class RuntimeConfig:
+    """Everything a ``WorkerRuntime`` needs, assembled identically in every mode.
+
+    The engine (inline/thread) and the spawned worker (process) previously
+    picked ``caller``'s ``offload_sync`` and ``normalize_callbacks`` on their
+    own, which made the two constructions drift apart. Both now describe the
+    worker here and let ``build`` apply one policy.
+    """
+
+    settings: Settings
+    task_queue: TaskQueue
+    request_queue: RequestQueue
+    purser: Any = None
+    handoff: PurserHandoff | None = None
+    signals: SignalManager | None = None
+    stats: Stats | None = None
+    external_stop: Any = None
+    seeding_done: Any = None
+    throttle: Any = None
+    offload_sync: bool = False
+    normalize_callbacks: bool = False
+
+    def build(self, spider: SpiderInstance, worker_id: str) -> WorkerRuntime:
+        spider.settings = self.settings
+        return WorkerRuntime(
+            spider=spider,
+            settings=self.settings,
+            task_queue=self.task_queue,
+            request_queue=self.request_queue,
+            purser=self.purser,
+            handoff=self.handoff,
+            worker_id=worker_id,
+            signals=self.signals,
+            stats=self.stats,
+            external_stop=self.external_stop,
+            caller=Caller(spider.syntax, offload_sync=self.offload_sync),
+            normalize_callbacks=self.normalize_callbacks,
+            seeding_done=self.seeding_done,
+            throttle=self.throttle,
+        )
 
 
 class WorkerRuntime:
@@ -92,7 +142,6 @@ class WorkerRuntime:
         self.caller = caller or Caller(spider.syntax)
         self.normalize_callbacks = normalize_callbacks
         self.seeding_done = seeding_done
-        self.throttle = throttle
         self.close_reason: str | None = None
         self._session_close_reason: str | None = None
         self.logformatter = build_logformatter(settings)
@@ -105,6 +154,9 @@ class WorkerRuntime:
         self.session: WorkerSession | None = None
         self.throttle = throttle or InLoopThrottle(settings)
         self.robots: RobotsPolicy | None = None
+        self._retry_codes = frozenset(
+            int(code) for code in settings.request_retry_http_codes
+        )
         self._exhausted: tuple[type[BaseException], ...] = ()
         self._lease_lost: tuple[type[BaseException], ...] = ()
         self._limit: tuple[type[BaseException], ...] = ()
@@ -139,7 +191,9 @@ class WorkerRuntime:
 
     @staticmethod
     def _portable_callback(value: Any) -> Any:
-        if inspect.ismethod(value):
+        if isinstance(value, dict):
+            return value
+        if inspect.ismethod(value) or isinstance(value, functools.partial):
             return serialize_callable(value)
         return value
 
@@ -180,8 +234,9 @@ class WorkerRuntime:
                     break
                 self.session = session
                 self._session_close_reason = None
+                idle = False
                 try:
-                    await self._run_session(session)
+                    idle = await self._run_session(session)
                 finally:
                     await self._close_session(
                         session,
@@ -190,6 +245,8 @@ class WorkerRuntime:
                         or "worker_loop",
                     )
                     self.session = None
+                if idle:
+                    break
         finally:
             await self._cancel_heartbeat()
             await self._nack_inflight()
@@ -207,7 +264,7 @@ class WorkerRuntime:
             )
 
     async def _heartbeat_loop(self) -> None:
-        interval = max(1.0, float(self.settings.inflight_timeout) / 3)
+        interval = max(0.05, float(self.settings.inflight_timeout) / 3)
         while True:
             await asyncio.sleep(interval)
             if self._inflight_tasks:
@@ -268,6 +325,7 @@ class WorkerRuntime:
     async def _open_session_with_retry(self) -> WorkerSession | None:
         attempts = 0
         max_attempts = max(0, int(self.settings.resource_retries))
+        backoff = 0.5
         while not self._should_stop():
             try:
                 return await self._open_session()
@@ -278,8 +336,12 @@ class WorkerRuntime:
                 attempts += 1
                 logger.warning("session resource lost during open: %s", exc)
             except (self._exhausted + self._limit) as exc:
-                attempts += 1
                 logger.info("waiting for resources: %s", exc)
+                if self.settings.keep_alive:
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 5.0)
+                    continue
+                attempts += 1
             if attempts > max_attempts:
                 logger.error(
                     "worker %s gave up opening a session after %s attempts",
@@ -287,7 +349,8 @@ class WorkerRuntime:
                     attempts,
                 )
                 return None
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 5.0)
         return None
 
     async def _open_session(self) -> WorkerSession:
@@ -359,6 +422,11 @@ class WorkerRuntime:
         deadline = time.monotonic() + max(0.0, timeout)
         per_try = min(0.1, max(0.01, self.settings.claim_poll_interval / 2))
         while not self._should_stop():
+            # A ready item is a pure in-memory check on every backend, so
+            # probe both queues without paying for a blocking wait.
+            claimed = await self._claim_ready(routes)
+            if claimed is not None:
+                return claimed
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -368,28 +436,40 @@ class WorkerRuntime:
                 if request is not None:
                     self._prefer_request = False
                     return "request", request
-                task = await self.task_queue.claim(routes, timeout=0.0)
-                if task is not None:
-                    self._prefer_request = True
-                    return "task", task
             else:
                 task = await self.task_queue.claim(routes, timeout=wait)
                 if task is not None:
                     self._prefer_request = True
                     return "task", task
-                request = await self.request_queue.claim(routes, timeout=0.0)
-                if request is not None:
-                    self._prefer_request = False
-                    return "request", request
-
-            if time.monotonic() >= deadline:
-                return None
             # Alternate the queue that gets the blocking wait so a slow
             # producer on one side cannot starve the other.
             self._prefer_request = not self._prefer_request
         return None
 
-    async def _run_session(self, session: WorkerSession) -> None:
+    async def _claim_ready(self, routes: set[str] | None) -> tuple[str, Any] | None:
+        if self._prefer_request:
+            request = await self.request_queue.claim(routes, timeout=0.0)
+            if request is not None:
+                self._prefer_request = False
+                return "request", request
+            task = await self.task_queue.claim(routes, timeout=0.0)
+            if task is not None:
+                self._prefer_request = True
+                return "task", task
+            return None
+        task = await self.task_queue.claim(routes, timeout=0.0)
+        if task is not None:
+            self._prefer_request = True
+            return "task", task
+        request = await self.request_queue.claim(routes, timeout=0.0)
+        if request is not None:
+            self._prefer_request = False
+            return "request", request
+        return None
+
+    async def _run_session(self, session: WorkerSession) -> bool:
+        """Run one session; return ``True`` when it only ran out of work."""
+
         ctx = self._context(session)
         routes = await self.caller.call(
             self.spider.session_routes, ctx=ctx, ctx_leading=True
@@ -400,7 +480,7 @@ class WorkerRuntime:
             reason = self._recycle_reason(session)
             if reason is not None:
                 self._session_close_reason = reason
-                return
+                return False
             claimed = await self._claim_next(
                 routes,
                 timeout=self.settings.claim_poll_interval,
@@ -411,7 +491,7 @@ class WorkerRuntime:
                 if idle_since is None:
                     idle_since = time.monotonic()
                 elif time.monotonic() - idle_since >= self.settings.idle_timeout:
-                    return
+                    return True
                 continue
 
             idle_since = None
@@ -426,7 +506,7 @@ class WorkerRuntime:
                     await self._invalidate_session(session, exc)
                     await self.task_queue.nack(item, delay=0.0)
                     logger.warning("task %s requeued after session abort: %s", item.id, exc)
-                    return
+                    return False
                 except SyntaxMismatch:
                     raise
                 except Exception as exc:
@@ -447,12 +527,13 @@ class WorkerRuntime:
                 logger.warning(
                     "request %s requeued after session abort: %s", item.url, exc
                 )
-                return
+                return False
             except Exception:
                 logger.exception("request %s callback failed", item.url)
                 raise
             finally:
                 self._inflight_requests.pop(item.id, None)
+        return False
 
     async def _invalidate_session(
         self, session: WorkerSession, exc: BaseException
@@ -472,27 +553,31 @@ class WorkerRuntime:
         return None
 
     async def _process_task(self, task: Task, ctx: SpiderCtx) -> None:
+        claimed = task
         self.stats.inc("task_received")
         await self.signals.send(
-            TASK_RECEIVED, caller=self.caller, task=task, worker_id=self.worker_id
+            TASK_RECEIVED, caller=self.caller, task=claimed, worker_id=self.worker_id
         )
         assert self.spider_middlewares is not None
+        processed = claimed
         try:
-            task = await self.spider_middlewares.process_task(task, self.spider, ctx)
-            results = self.caller.results(self.spider.start_requests, task, ctx=ctx)
-            await self._consume(results, ctx, parent_task_id=task.id)
+            processed = await self.spider_middlewares.process_task(
+                claimed, self.spider, ctx
+            )
+            results = self.caller.results(self.spider.start_requests, processed, ctx=ctx)
+            await self._consume(results, ctx, parent_task_id=claimed.id)
         except CloseSpider as exc:
-            await self.task_queue.ack(task)
+            await self.task_queue.ack(claimed)
             self.request_close(exc.reason)
             return
         except IgnoreRequest:
             self.stats.inc("task_ignored")
-            await self.task_queue.ack(task)
+            await self.task_queue.ack(claimed)
             return
         self.stats.inc("task_succeeded")
-        await self.task_queue.ack(task)
+        await self.task_queue.ack(claimed)
         await self.signals.send(
-            TASK_SUCCEEDED, caller=self.caller, task=task, worker_id=self.worker_id
+            TASK_SUCCEEDED, caller=self.caller, task=processed, worker_id=self.worker_id
         )
 
     async def _retry_or_drop(self, task: Task, exc: BaseException, ctx: SpiderCtx) -> None:
@@ -706,8 +791,8 @@ class WorkerRuntime:
             worker_id=self.worker_id,
         )
 
-    def _retry_http_codes(self) -> set[int]:
-        return {int(code) for code in self.settings.request_retry_http_codes}
+    def _retry_http_codes(self) -> frozenset[int]:
+        return self._retry_codes
 
     def _retry_delay(self, response: Response | None) -> float:
         if response is not None:
@@ -806,8 +891,9 @@ class WorkerRuntime:
 
         The valve only pauses while the claim count is advancing: a worker
         that pauses is also a consumer, so if every worker pauses nothing
-        drains the queue and the crawl would stall. An unchanged claim count
-        means no sibling is making room, so production resumes.
+        drains the queue and the crawl would stall.  Production resumes only
+        after several consecutive samples show an unchanged claim count, so a
+        single quiet poll interval is not mistaken for a stall.
 
         With a single worker the producer is the only consumer, so the valve
         is skipped outright.
@@ -816,11 +902,16 @@ class WorkerRuntime:
         watermark = self.settings.request_high_watermark
         if watermark <= 0 or self.settings.workers <= 1:
             return
+        stable = 0
         while await self.request_queue.ready_size() >= watermark:
             claims = await self.request_queue.claimed_count()
             await asyncio.sleep(self.settings.claim_poll_interval)
             if await self.request_queue.claimed_count() == claims:
-                return
+                stable += 1
+                if stable >= _BACKPRESSURE_STABLE_ROUNDS:
+                    return
+            else:
+                stable = 0
 
     async def _consume(
         self,

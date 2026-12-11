@@ -57,7 +57,7 @@ request = Request(
 | --- | --- |
 | `url` | 完整 URL |
 | `method` / `headers` / `body` | HTTP 请求信息；`body` 支持 `str` 或 `bytes` |
-| `callback` / `errback` | 可调用对象、方法名字符串或 `module:function` 路径 |
+| `callback` / `errback` | 字符串、模块级函数、绑定方法或 `functools.partial` 包装；在 `Request` 构造时校验可移植性 |
 | `meta` | 请求上下文；`timeout` 会覆盖 `download_timeout`，`robotstxt_bypass` 见下节 |
 | `cb_kwargs` | 回调命名参数 |
 | `priority` | 队列优先级；重试时按 `request_retry_priority_adjust` 调整 |
@@ -83,7 +83,7 @@ async def parse(self, response, ctx=None):
         yield request
 ```
 
-`follow()` 默认沿用当前请求的 `callback`、`meta`、`cb_kwargs`、`route` 和 `priority`；传入新的 `callback` 可覆盖。
+`follow()` 默认沿用当前请求的全部字段（`headers`、`errback`、`meta`、`cb_kwargs`、`route`、`priority`、`max_retries`），`method` 改为 `GET`、重试计数归零并生成新的请求 `id`；传入新的 `callback` 可覆盖。
 
 cookie 不由请求携带：每个 worker 会话有一个 `ctx.session.cookies`，下载器发请求前自动把它合并进 `Cookie` 头；`response.cookies` 是本次响应的原始 `Set-Cookie` 头字符串元组（`tuple[str, ...]`），只反映这一跳。需要读累积的登录态时用 `ctx.session.cookies`，详见[资源会话](resources.md)。
 
@@ -131,7 +131,7 @@ probe = Request(
 - Scrapy 风格：`parse(self, response)`、`process_request(request, spider)`；
 - 需要上下文：在末尾加 `ctx` 参数，或使用名为 `ctx` / `context` 的参数。
 
-写法由蜘蛛语法决定：`Spider` 的钩子用 `async def` / 异步生成器，`SyncSpider` 的钩子用 `def` / 生成器；混用会在类创建时抛 `TypeError`。跨进程队列中的 callback/errback 会被序列化为 `module:qualname` 或方法名；thread 模式在 claim 后把绑定方法重绑定到执行 worker。因此优先使用可导入的模块级函数或 Spider 方法。
+写法由蜘蛛语法决定：`Spider` 的钩子用 `async def` / 异步生成器，`SyncSpider` 的钩子用 `def` / 生成器；混用会在类创建时抛 `TypeError`。`callback` / `errback` 支持字符串、模块级函数、绑定方法和它们的 `functools.partial`；跨进程队列会把它们序列化为 `module:qualname`、方法名或 partial 描述，lambda、局部函数与可调用对象在 process 模式入队时报 `ConfigError`；thread 模式在 claim 后把绑定方法/partial 重绑定到执行 worker。因此优先使用可导入的模块级函数或 Spider 方法。
 
 ## 去重、重试与 errback
 

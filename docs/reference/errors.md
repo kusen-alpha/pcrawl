@@ -9,7 +9,6 @@ PcrawlError
 ├── ConfigError
 │   └── SyntaxMismatch
 ├── UsageError
-├── QueueError
 ├── WorkerError
 ├── ResourceUnavailable
 ├── IgnoreRequest
@@ -21,7 +20,6 @@ PcrawlError
 | `ConfigError` | 设置非法、钩子形态与蜘蛛语法不符、(语法, 模式) 门面不匹配、缺少池、默认 `start_requests` 缺 `url` | 启动失败或当前回调失败 |
 | `SyntaxMismatch` | 回调、errback、中间件、管道、统计导出器、信号处理器与蜘蛛语法不符（双向） | 永远致命：重试、丢弃、信号发送等隔离路径都会重新抛出 |
 | `UsageError` | CLI 用法问题：缺项目、未知 spider、目标已存在、非法名字 | `main()` 打印 `Error: ...` 到 stderr 并返回 `1`，不带 traceback |
-| `QueueError` | 队列操作失败（`put` / `claim` / `ack` / `nack` / `heartbeat`） | 向上抛出 |
 | `WorkerError` | `process` 模式下 worker 进程异常退出，且重启次数已超过 `worker_restart_limit` | 停止剩余 worker 后由 `run()` 抛出 |
 | `ResourceUnavailable` | 运行正常收尾但队列仍有未完成条目（典型场景：worker 重试耗尽仍打不开会话） | 由 `run()` 抛出，避免把积压误报为 `finished` |
 | `IgnoreRequest` | 中间件或回调主动跳过 | ack 当前条目，计入 `request_ignored` / `task_ignored` |

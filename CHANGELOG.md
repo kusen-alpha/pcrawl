@@ -9,7 +9,7 @@
 - Spider 基类改为按语法划分：`Spider` 只写异步钩子（`async def`），新增 `SyncSpider` 写阻塞钩子（`def`）。删除 `AsyncSpider` / `MultiThreadSpider` / `MultiProcessSpider`，执行模式不再由 Spider 类决定。
 - 执行模式上移为引擎 / CLI 参数：`CrawlerEngine(..., mode="inline" | "thread" | "process")` 与 `pcrawl crawl --mode`，默认 `inline`；`Settings` 中的 `MODE` / `PCRAWL_MODE` 会报 `ConfigError`。
 - 删除 `Spider.execution_mode`、`purser_mode` 设置与 `--purser` CLI 参数。`purser_mode` 作为已移除配置键会给出迁移提示。
-- `start_tasks(ctx=None)` 成为唯一任务种子入口；删除零参数 `start_requests(self)` 一次性初始请求路径，所有初始工作都必须产出 `Task`。
+- `start_tasks(ctx=None)` 成为唯一任务种子入口；删除零参数 `start_requests(self)` 一次性初始请求路径，所有初始工作都必须产出 `Task`。`start_tasks` 在父进程执行一次，拿到的是 seed 上下文（`ctx.session` 与 `ctx.downloader` 均为 `None`）；需要登录态的任务发现放在 `start_requests(task, ctx)`。
 - 上下文拆成孪生类型：`SpiderContext`（`await ctx.invalidate(...)`、异步 purser 门面）与 `SyncSpiderContext`（`ctx.invalidate(...)`、阻塞门面），字段完全一致。
 - purser 门面按 (语法, 模式) 唯一化：async × inline/thread/process → `Purser` / `ThreadPurser` / `ProcessPurser`；sync × inline/thread/process → `SyncPurser`（`SyncThreadPurser` 也接受）/ `SyncThreadPurser` / `SyncProcessPurser`。不匹配在引擎构造阶段报 `ConfigError`。
 - 资源访问统一为 purser 原生语法：异步门面 `await ctx.purser.get_pool(name)`，阻塞门面 `ctx.purser.pool(name)`；`ThreadPurser` 只提供 `get_pool`。
@@ -36,12 +36,23 @@
 - `lease.ban(reason=...)` 一步完成“BANNED 归还 + 资源退役 + 撤销同资源其他租约”，替代手拼 `release(...)` + `pool.admin.ban(...)`；幂等，可配合 `await ctx.invalidate(...)` 换资源。
 - `await lease.mark_used()` 的用量到顶用法：`use_limit=N` 的第 N 次使用成功，第 N+1 次调用才抛 `LeaseLimitReached` 触发换资源。
 - Task 级去重：`TASK_DEDUP_TTL`（默认 `0`，关闭）与 `TASK_DEDUP_CAPACITY`（默认 1,000,000）；指纹为 `route + 规范化 payload`，`Task(dont_filter=True)` 跳过判重，`nack` 与崩溃恢复重投不重新判重，被过滤任务计 `task_filtered`；process 模式指纹表随 `Manager` 共享。
+- process 模式信号回传：worker 内产生的 `WORKER_*`、`SESSION_*`、`TASK_*`、`REQUEST_*`、`ITEM_SCRAPED` 经上报通道以可序列化摘要回传父进程，由父进程 `SignalManager` 统一派发；回传尽力而为，不作为可靠审计。
+- `Request.callback` / `errback` 支持 `functools.partial`：thread 模式在 claim 后重绑定，process 模式序列化为 partial 描述；lambda、局部函数与可调用对象在构造/入队时校验并报 `ConfigError`。
+- `Request.follow()` 默认继承全部请求字段（`headers`、`errback`、`meta`、`cb_kwargs`、`route`、`priority`、`max_retries`），`method` 重置为 `GET`、重试计数归零、生成新 `id`。
+- 任一 worker 抛出未处理异常时，引擎先置停止标志并让其余 worker 优雅收尾，再重抛首个异常；`thread` 模式的阻塞钩子在 worker 独立线程执行，不占事件循环，也不会留下后台线程继续领取条目。
+
+### 修复
+
+- process 模式子进程忽略 `SIGINT`：Ctrl-C 由父进程收敛停止标志、等待子进程退出并回收在途条目，不再因子进程先被杀而等满 `inflight_timeout`。
+- supervisor 关闭宽限：进程超过 `shutdown_timeout` 后再给 5 秒有序退出，仍未退出才 `terminate`。
+- 在途心跳周期改为 `max(0.05, inflight_timeout / 3)`，短超时下不再空转。
 
 ### 移除
 
 - `AsyncSpider`、`MultiThreadSpider`、`MultiProcessSpider`。
 - `Spider.execution_mode`、`Settings.purser_mode`、CLI `--purser`。
 - 零参数 `start_requests(self)` 种子路径。
+- `QueueError`：队列操作失败直接向上抛出原始异常。
 
 ### 文档
 

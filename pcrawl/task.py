@@ -2,8 +2,33 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+# Single source of truth for the serialized Task shape: ``to_dict`` and
+# ``from_dict`` both walk this tuple.
+_TASK_FIELDS: tuple[str, ...] = (
+    "id",
+    "route",
+    "payload",
+    "priority",
+    "retries",
+    "max_retries",
+    "created_at",
+    "dont_filter",
+)
+
+_TASK_COERCERS: dict[str, Callable[[Any], Any]] = {
+    "id": lambda value: str(value or uuid.uuid4().hex),
+    "route": lambda value: str(value or ""),
+    "payload": lambda value: dict(value or {}),
+    "priority": lambda value: int(value or 0),
+    "retries": lambda value: int(value or 0),
+    "max_retries": lambda value: value,
+    "created_at": lambda value: float(value or time.time()),
+    "dont_filter": bool,
+}
 
 
 @dataclass
@@ -28,26 +53,10 @@ class Task:
     dont_filter: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "route": self.route,
-            "payload": self.payload,
-            "priority": self.priority,
-            "retries": self.retries,
-            "max_retries": self.max_retries,
-            "created_at": self.created_at,
-            "dont_filter": self.dont_filter,
-        }
+        return {name: getattr(self, name) for name in _TASK_FIELDS}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Task:
         return cls(
-            id=str(data.get("id") or uuid.uuid4().hex),
-            route=str(data.get("route") or ""),
-            payload=dict(data.get("payload") or {}),
-            priority=int(data.get("priority") or 0),
-            retries=int(data.get("retries") or 0),
-            max_retries=data.get("max_retries"),
-            created_at=float(data.get("created_at") or time.time()),
-            dont_filter=bool(data.get("dont_filter")),
+            **{name: _TASK_COERCERS[name](data.get(name)) for name in _TASK_FIELDS}
         )

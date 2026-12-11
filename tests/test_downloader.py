@@ -70,10 +70,10 @@ def test_proxy_meta_selects_dedicated_clients():
         p1_again = Request(url="http://b/", meta={"proxy": "http://proxy-1:8080"})
         p2 = Request(url="http://c/", meta={"proxy": "http://proxy-2:8080"})
         direct = Request(url="http://d/")
-        first = downloader._client_for(p1)
-        assert downloader._client_for(p1_again) is first
-        assert downloader._client_for(p2) is not first
-        assert downloader._client_for(direct) is not first
+        first = await downloader._client_for(p1)
+        assert await downloader._client_for(p1_again) is first
+        assert await downloader._client_for(p2) is not first
+        assert await downloader._client_for(direct) is not first
         await downloader.close()
         assert downloader._clients == {}
 

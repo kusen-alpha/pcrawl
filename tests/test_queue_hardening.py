@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
+import threading
 import time
 
 from pcrawl import (
@@ -73,7 +74,7 @@ def test_shared_memory_task_queue_delayed_nack():
         manager = ctx.Manager()
         try:
             queue = SharedMemoryTaskQueue(
-                manager.list(), manager.Lock(), delayed=manager.list()
+                manager.dict(), manager.Lock(), delayed=manager.list()
             )
             await queue.put(Task(payload={"n": 1}))
             task = await queue.claim(timeout=0.01)
@@ -95,7 +96,7 @@ def test_shared_memory_request_queue_delayed_nack():
         manager = ctx.Manager()
         try:
             queue = SharedMemoryRequestQueue(
-                manager.list(),
+                manager.dict(),
                 manager.Lock(),
                 manager.dict(),
                 delayed=manager.list(),
@@ -116,25 +117,25 @@ def test_shared_memory_request_queue_delayed_nack():
 
 def _shared_task_queue(manager, *, inflight_timeout: float = 0.0, dedup_ttl: float = 0.0):
     return SharedMemoryTaskQueue(
-        manager.list(),
+        manager.dict(),
         manager.Lock(),
         delayed=manager.list(),
-        processing=manager.dict(),
-        deadline=manager.dict(),
+        inflight=manager.dict(),
         inflight_timeout=inflight_timeout,
         dedup=manager.dict(),
+        dedup_order=manager.list(),
         dedup_ttl=dedup_ttl,
     )
 
 
 def _shared_request_queue(manager, *, inflight_timeout: float = 0.0):
     return SharedMemoryRequestQueue(
-        manager.list(),
+        manager.dict(),
         manager.Lock(),
         manager.dict(),
         delayed=manager.list(),
-        processing=manager.dict(),
-        deadline=manager.dict(),
+        dedup_order=manager.list(),
+        inflight=manager.dict(),
         inflight_timeout=inflight_timeout,
     )
 
@@ -410,12 +411,11 @@ def test_shared_memory_priority_queue_claims_in_priority_order():
         manager = ctx.Manager()
         try:
             queue = SharedMemoryTaskQueue(
-                manager.list(),
+                manager.dict(),
                 manager.Lock(),
                 order="priority",
                 delayed=manager.list(),
-                processing=manager.dict(),
-                deadline=manager.dict(),
+                inflight=manager.dict(),
             )
             for n, priority in ((1, 2), (2, 5), (3, 5), (4, 9)):
                 await queue.put(Task(payload={"n": n}, priority=priority))
@@ -459,5 +459,38 @@ def test_shared_memory_request_ready_size_excludes_claimed_work():
             assert await queue.claimed_count() == 1
         finally:
             manager.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_zero_timeout_claim_skips_the_executor_even_while_a_wait_is_pending():
+    async def scenario():
+        queue = MemoryTaskQueue()
+        waiter = asyncio.create_task(queue.claim(timeout=0.5))
+        await asyncio.sleep(0.05)
+
+        started = time.monotonic()
+        assert await queue.claim(timeout=0.0) is None
+        assert time.monotonic() - started < 0.2
+        assert await waiter is None
+
+    asyncio.run(scenario())
+
+
+def test_blocking_memory_claims_wait_on_a_dedicated_thread():
+    async def scenario():
+        task_queue = MemoryTaskQueue()
+        request_queue = MemoryRequestQueue()
+        await task_queue.put(Task(payload={"n": 1}))
+        assert await request_queue.put(Request("http://example.com/a")) is True
+
+        assert await task_queue.claim(timeout=1.0) is not None
+        assert await request_queue.claim(timeout=1.0) is not None
+
+        names = {thread.name for thread in threading.enumerate()}
+        assert any(name.startswith("pcrawl-claim") for name in names)
+
+        await task_queue.close()
+        await request_queue.close()
 
     asyncio.run(scenario())

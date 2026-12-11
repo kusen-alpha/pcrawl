@@ -6,7 +6,9 @@ import hashlib
 import importlib
 import inspect
 import json
+import pickle
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from contextlib import suppress
 from typing import Any, Literal, cast, overload
 from urllib.parse import urldefrag
 
@@ -16,6 +18,7 @@ SpiderSyntax = Literal["async", "sync"]
 
 _UNSET = object()
 _END = object()
+_PARTIAL_KEY = "__pcrawl_partial__"
 
 
 def load_object(path: str) -> Any:
@@ -35,6 +38,14 @@ def load_object(path: str) -> Any:
 
 def object_path(obj: Any) -> str:
     return f"{obj.__module__}:{obj.__qualname__}"
+
+
+async def cancel_task(task: asyncio.Task[Any] | None) -> None:
+    if task is None:
+        return
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
 
 
 def component_entries(values: Any) -> list[tuple[Any, int | float]]:
@@ -77,6 +88,26 @@ def build_components(values: Any, settings: Any) -> list[Any]:
     return result
 
 
+def _ctx_parameter(func: Callable[..., Any]) -> tuple[str, Any] | None:
+    """Uncached ``(name, kind)`` of the optional ``ctx`` parameter."""
+
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return None
+    param = signature.parameters.get("ctx")
+    if param is None:
+        param = signature.parameters.get("context")
+    if param is None:
+        return None
+    return param.name, param.kind
+
+
+@functools.lru_cache(maxsize=1024)
+def _cached_ctx_parameter(func: Callable[..., Any]) -> tuple[str, Any] | None:
+    return _ctx_parameter(func)
+
+
 def _ctx_arguments(
     func: Callable[..., Any],
     args: tuple[Any, ...],
@@ -88,21 +119,20 @@ def _ctx_arguments(
 
     This is the only signature sniffing pcrawl keeps: the contract fixes every
     other parameter position, so presence of the context parameter is the sole
-    optional shape.
+    optional shape.  The resolved parameter is cached per callable, turning the
+    per-call reflection into a dict hit.
     """
 
     try:
-        signature = inspect.signature(func)
-    except (TypeError, ValueError):
+        info = _cached_ctx_parameter(func)
+    except TypeError:  # unhashable callable objects bypass the cache
+        info = _ctx_parameter(func)
+    if info is None:
         return args, {}
-    param = signature.parameters.get("ctx")
-    if param is None:
-        param = signature.parameters.get("context")
-    if param is None:
-        return args, {}
-    if param.kind is inspect.Parameter.KEYWORD_ONLY:
-        return args, {param.name: ctx}
-    if param.kind is inspect.Parameter.VAR_POSITIONAL:
+    name, kind = info
+    if kind is inspect.Parameter.KEYWORD_ONLY:
+        return args, {name: ctx}
+    if kind is inspect.Parameter.VAR_POSITIONAL:
         return ((ctx, *args) if leading else (*args, ctx)), {}
     if leading:
         return (ctx, *args), {}
@@ -142,10 +172,9 @@ def _callable_name(func: Any) -> str:
     return str(name or type(target).__qualname__)
 
 
-def callable_syntax(func: Any) -> SpiderSyntax | None:
-    """Classify a callable as ``async`` or ``sync``; ``None`` if unknown."""
+def _syntax_of(target: Any) -> SpiderSyntax | None:
+    """Uncached syntax classification of an already-unwrapped callable."""
 
-    target = _unwrap_callable(func)
     if inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target):
         return "async"
     if (
@@ -164,6 +193,21 @@ def callable_syntax(func: Any) -> SpiderSyntax | None:
             return "async"
         return "sync"
     return None
+
+
+@functools.lru_cache(maxsize=2048)
+def _cached_syntax_of(target: Any) -> SpiderSyntax | None:
+    return _syntax_of(target)
+
+
+def callable_syntax(func: Any) -> SpiderSyntax | None:
+    """Classify a callable as ``async`` or ``sync``; ``None`` if unknown."""
+
+    target = _unwrap_callable(func)
+    try:
+        return _cached_syntax_of(target)
+    except TypeError:  # unhashable callable objects bypass the cache
+        return _syntax_of(target)
 
 
 def ensure_callable_syntax(func: Any, syntax: SpiderSyntax) -> None:
@@ -298,28 +342,73 @@ class Caller:
         yield value
 
 
-def accepts_ctx(func: Callable[..., Any]) -> bool:
-    """Whether a callable declares a ``ctx``/``context`` parameter."""
+def validate_portable_callable(value: Any) -> None:
+    """Reject callables that cannot cross the queue boundary.
 
-    try:
-        signature = inspect.signature(func)
-    except (TypeError, ValueError):
-        return False
-    return "ctx" in signature.parameters or "context" in signature.parameters
+    Request callbacks must survive serialization: strings, module-level
+    functions, bound spider methods, and ``functools.partial`` wrappers of
+    those. Local functions, lambdas and callable objects fail here instead of
+    on the first process-mode claim.
+    """
+
+    if value is None or isinstance(value, str):
+        return
+    if isinstance(value, dict) and _PARTIAL_KEY in value:
+        spec = value[_PARTIAL_KEY]
+        validate_portable_callable(spec.get("func") if isinstance(spec, dict) else None)
+        return
+    if isinstance(value, functools.partial):
+        validate_portable_callable(value.func)
+        try:
+            pickle.dumps((value.args, value.keywords), protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception as exc:
+            raise ConfigError(
+                "functools.partial arguments must be picklable to be queued "
+                f"across processes: {exc}"
+            ) from exc
+        return
+    if inspect.ismethod(value):
+        return
+    if inspect.isfunction(value):
+        if "<" in value.__qualname__ or not value.__module__:
+            raise ConfigError(
+                f"callback {value.__qualname__!r} is a local function and cannot "
+                "be queued across processes; use a module-level function, a "
+                "spider method or a string"
+            )
+        return
+    raise ConfigError(
+        "request callbacks/errbacks must be strings, module-level functions, "
+        "bound methods or functools.partial of those to be queued across "
+        f"processes; got {type(value)!r}"
+    )
 
 
-def serialize_callable(value: Any) -> str | None:
+def serialize_callable(value: Any) -> str | dict[str, Any] | None:
     """Serialize a callback for shared-memory queues."""
 
     if value is None or isinstance(value, str):
         return value
+    if isinstance(value, dict) and _PARTIAL_KEY in value:
+        return value
+    if isinstance(value, functools.partial):
+        validate_portable_callable(value)
+        return {
+            _PARTIAL_KEY: {
+                "func": serialize_callable(value.func),
+                "args": tuple(value.args),
+                "kwargs": dict(value.keywords or {}),
+            }
+        }
     if inspect.ismethod(value):
         return value.__name__
     if inspect.isfunction(value):
+        validate_portable_callable(value)
         return object_path(value)
     raise ConfigError(
-        "request callbacks/errbacks must be strings, module-level functions "
-        "or bound spider methods to be queued across processes"
+        "request callbacks/errbacks must be strings, module-level functions, "
+        "bound methods or functools.partial of those to be queued across "
+        "processes"
     )
 
 
@@ -375,6 +464,20 @@ def resolve_callable(
 ) -> Callable[..., Any] | None:
     if value is None:
         return default
+    if isinstance(value, dict) and _PARTIAL_KEY in value:
+        spec = value[_PARTIAL_KEY]
+        func_value = spec.get("func") if isinstance(spec, dict) else None
+        target = resolve_callable(spider, func_value, None)
+        if target is None:
+            raise TypeError("partial callback is missing its target function")
+        try:
+            return functools.partial(
+                target,
+                *(spec.get("args") or ()),
+                **(spec.get("kwargs") or {}),
+            )
+        except TypeError as exc:
+            raise TypeError(f"invalid partial callback: {exc}") from exc
     if isinstance(value, str):
         resolved = getattr(spider, value, None)
         if resolved is not None:

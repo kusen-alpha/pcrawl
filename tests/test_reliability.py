@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import os
 import signal
 import threading
@@ -15,9 +16,12 @@ from pcrawl import (
     Request,
     Response,
     Settings,
+    SharedMemoryRequestQueue,
+    SharedMemoryTaskQueue,
     Spider,
     Task,
 )
+from pcrawl.runtime import WorkerRuntime
 
 
 def _fast(**extra) -> Settings:
@@ -486,3 +490,166 @@ def test_worker_crash_is_restarted_and_inflight_task_recovers(tmp_path):
 
     assert os.path.exists(marker)
     assert stats["item_scraped"] == 1
+
+
+class _StubQueue:
+    def __init__(self, size: int = 0) -> None:
+        self._size = size
+
+    async def open(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def put(self, item, **kwargs):
+        return True
+
+    async def claim(self, routes=None, timeout=0.0):
+        return None
+
+    async def ack(self, item) -> None:
+        return None
+
+    async def nack(self, item, delay=0.0) -> None:
+        return None
+
+    async def heartbeat(self, ids) -> None:
+        return None
+
+    async def size(self) -> int:
+        return self._size
+
+    async def ready_size(self) -> int:
+        return self._size
+
+    async def claimed_count(self) -> int:
+        return 0
+
+
+class _IdleRuntimeSpider(Spider):
+    name = "idle-runtime"
+
+    async def start_tasks(self):
+        return
+        yield
+
+    async def parse(self, response):
+        return
+        yield
+
+
+def test_idle_session_end_does_not_reopen_while_work_is_inflight():
+    async def scenario() -> int:
+        done = asyncio.Event()
+        done.set()
+        runtime = WorkerRuntime(
+            spider=_IdleRuntimeSpider(),
+            settings=_fast(idle_timeout=0.01),
+            task_queue=_StubQueue(size=1),
+            request_queue=_StubQueue(),
+            worker_id="w",
+            seeding_done=done,
+        )
+        opened = 0
+
+        async def fake_open():
+            nonlocal opened
+            opened += 1
+            return object()
+
+        async def fake_run(session):
+            return True
+
+        async def fake_close(session, reason):
+            return None
+
+        runtime._open_session_with_retry = fake_open
+        runtime._run_session = fake_run
+        runtime._close_session = fake_close
+        await asyncio.wait_for(runtime.run(), 5)
+        return opened
+
+    assert asyncio.run(scenario()) == 1
+
+
+def test_keep_alive_waits_past_the_retry_budget_for_resources():
+    async def scenario() -> int:
+        runtime = WorkerRuntime(
+            spider=_IdleRuntimeSpider(),
+            settings=_fast(keep_alive=True, resource_retries=0),
+            task_queue=_StubQueue(),
+            request_queue=_StubQueue(),
+            worker_id="w",
+        )
+        runtime._exhausted = (RuntimeError,)
+        attempts = 0
+
+        async def failing_open():
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("pool exhausted")
+
+        runtime._open_session = failing_open
+
+        async def stop_later() -> None:
+            await asyncio.sleep(0.8)
+            runtime.stop()
+
+        watchdog = asyncio.create_task(stop_later())
+        try:
+            await asyncio.wait_for(runtime.run(), 5)
+        finally:
+            watchdog.cancel()
+        return attempts
+
+    assert asyncio.run(scenario()) >= 2
+
+
+class _ReplaceTaskIdMiddleware:
+    async def process_task(self, task, spider, ctx):
+        return Task(payload=dict(task.payload), id="replaced")
+
+
+class _SeededSpider(Spider):
+    name = "seeded"
+
+    async def start_tasks(self):
+        return
+        yield
+
+    async def start_requests(self, task, ctx):
+        yield Item(task_id=task.id)
+
+
+def test_task_middleware_id_swap_keeps_shared_queue_bookkeeping():
+    manager = multiprocessing.Manager()
+    try:
+        task_queue = SharedMemoryTaskQueue(
+            manager.dict(), manager.Lock(), poll_interval=0.01
+        )
+        request_queue = SharedMemoryRequestQueue(
+            manager.dict(), manager.Lock(), manager.dict(), poll_interval=0.01
+        )
+
+        async def scenario() -> None:
+            await task_queue.put(Task(payload={"n": 1}, id="original"))
+            done = asyncio.Event()
+            done.set()
+            runtime = WorkerRuntime(
+                spider=_SeededSpider(),
+                settings=_fast(
+                    spider_middlewares=(_ReplaceTaskIdMiddleware,),
+                    idle_timeout=0.05,
+                ),
+                task_queue=task_queue,
+                request_queue=request_queue,
+                worker_id="w",
+                seeding_done=done,
+            )
+            await asyncio.wait_for(runtime.run(), 10)
+            assert await task_queue.size() == 0
+
+        asyncio.run(scenario())
+    finally:
+        manager.shutdown()

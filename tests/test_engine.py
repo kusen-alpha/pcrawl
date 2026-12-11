@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
 
 import pytest
 
 from pcrawl import (
+    ITEM_SCRAPED,
     REQUEST_FAILED,
     REQUEST_RECEIVED,
     REQUEST_SUCCEEDED,
@@ -1420,13 +1423,15 @@ def _valve_stub(queue, *, workers=2, watermark=4):
 
 
 def test_watermark_valve_waits_while_claims_advance():
-    queue = _ScriptQueue(depths=[4, 4], claims=[0, 5, 5, 5])
-    assert _valve_stub(queue) == 2
+    # One advancing round resets the stall counter, then three quiet rounds
+    # resume production.
+    queue = _ScriptQueue(depths=[4, 4, 4, 4], claims=[0, 5, 5, 5, 5, 5, 5, 5])
+    assert _valve_stub(queue) == 4
 
 
-def test_watermark_valve_resumes_when_no_claim_progresses():
-    queue = _ScriptQueue(depths=[4], claims=[7, 7])
-    assert _valve_stub(queue) == 1
+def test_watermark_valve_resumes_after_stable_rounds_without_progress():
+    queue = _ScriptQueue(depths=[4, 4, 4], claims=[7, 7, 7, 7, 7, 7])
+    assert _valve_stub(queue) == 3
 
 
 def test_watermark_valve_skips_below_watermark_and_with_one_worker():
@@ -1464,3 +1469,137 @@ def test_request_high_watermark_never_stalls_when_nothing_drains():
     ).run()
 
     assert stats["item_scraped"] == _FanoutSpider.max_nodes
+
+
+def test_thread_mode_rebinds_partial_callback_to_worker_spider():
+    class PartialSpider(Spider):
+        name = "thread-partial"
+
+        async def start_tasks(self):
+            yield Task(payload={})
+
+        async def start_requests(self, task, ctx):
+            yield Request(
+                "http://local/",
+                callback=functools.partial(self.parse, marker="m"),
+            )
+
+        async def parse(self, response, marker=None):
+            yield Item(marker=marker)
+
+    stats = CrawlerEngine(
+        PartialSpider,
+        _fast_settings(
+            downloader_middlewares=(_ShortCircuitMiddleware(),),
+            workers=2,
+        ),
+        mode="thread",
+    ).run()
+
+    assert stats["item_scraped"] == 1
+
+
+class _ThreadExplodingSpider(SyncSpider):
+    name = "thread-exploding"
+
+    def start_tasks(self):
+        yield Task(payload={})
+
+    def start_requests(self, task, ctx):
+        yield Request("http://local/", callback=self.parse)
+
+    def parse(self, response):
+        raise RuntimeError("thread boom")
+
+
+def test_thread_worker_failure_stops_the_other_workers():
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="thread boom"):
+        CrawlerEngine(
+            _ThreadExplodingSpider,
+            _fast_settings(
+                workers=2,
+                keep_alive=True,
+                callback_exceptions_fatal=True,
+                downloader=_OfflineDownloader(),
+            ),
+            mode="thread",
+        ).run()
+    assert time.monotonic() - started < 10
+
+
+class _InlineExplodingSpider(Spider):
+    name = "inline-exploding"
+
+    async def start_tasks(self):
+        yield Task(payload={})
+
+    async def start_requests(self, task, ctx):
+        yield Request("http://local/", callback=self.parse)
+
+    async def parse(self, response):
+        raise RuntimeError("inline boom")
+
+
+def test_inline_worker_failure_stops_the_other_workers():
+    engine = CrawlerEngine(
+        _InlineExplodingSpider,
+        _fast_settings(
+            workers=2,
+            keep_alive=True,
+            callback_exceptions_fatal=True,
+            downloader=_OfflineDownloader(),
+        ),
+        mode="inline",
+    )
+    with pytest.raises(RuntimeError, match="inline boom"):
+        engine.run()
+    assert engine._run_stop.is_set()
+
+
+def test_thread_mode_runs_sync_hooks_off_the_worker_loop():
+    thread_names = []
+
+    class HookSpider(SyncSpider):
+        name = "thread-hook-offload"
+
+        def start_tasks(self):
+            yield Task(payload={})
+
+        def start_requests(self, task, ctx):
+            thread_names.append(threading.current_thread().name)
+            yield Item(done=True)
+
+    stats = CrawlerEngine(
+        HookSpider, _fast_settings(workers=1), mode="thread"
+    ).run()
+
+    assert stats["item_scraped"] == 1
+    assert thread_names
+    assert all(name != "pcrawl-0" for name in thread_names)
+
+
+class _SignalForwardSpider(SyncSpider):
+    name = "signal-forward"
+    count = 3
+
+    def start_tasks(self):
+        for index in range(self.count):
+            yield Task(payload={"index": index})
+
+    def start_requests(self, task, ctx):
+        yield Item(index=task.payload["index"])
+
+
+def test_process_mode_forwards_worker_signals_to_parent_handlers():
+    seen = []
+
+    engine = CrawlerEngine(
+        _SignalForwardSpider, _fast_settings(workers=1), mode="process"
+    )
+    engine.signals.connect(ITEM_SCRAPED, lambda item, worker_id: seen.append(item))
+    stats = engine.run()
+
+    assert stats["item_scraped"] == _SignalForwardSpider.count
+    assert len(seen) == _SignalForwardSpider.count
+    assert sorted(item["index"] for item in seen) == [0, 1, 2]

@@ -82,7 +82,7 @@ async def parse(self, response, ctx=None):
 | 字段 | 说明 |
 | --- | --- |
 | `url` / `method` / `headers` / `body` | 请求内容 |
-| `callback` / `errback` | 字符串、模块级函数或绑定方法；thread/process 会重绑定绑定方法 |
+| `callback` / `errback` | 字符串、模块级函数、绑定方法或 `functools.partial`；thread/process 会重绑定绑定方法 |
 | `meta` / `cb_kwargs` | 透传数据与回调参数 |
 | `priority` | 越大越先出队（priority 模式） |
 | `dont_filter` | 跳过去重 |
@@ -182,6 +182,6 @@ engine = CrawlerEngine(
 ## 持久化边界
 
 - 队列只保存 JSON：`Task.payload`、`Request.meta`、`cb_kwargs` 必须可序列化。
-- `Request.callback/errback` 只能是字符串、模块级函数或绑定到 spider 的方法。`thread` 模式在 claim 后把绑定方法转成方法名，交给执行线程的 Spider；`process` 模式在入队序列化时完成同样的事。
+- `Request.callback/errback` 只能是字符串、模块级函数、绑定到 spider 的方法或它们的 `functools.partial`。`thread` 模式在 claim 后把绑定方法与 partial 转成可解析形式，交给执行线程的 Spider；`process` 模式在入队序列化时完成同样的事，lambda、局部函数与可调用对象在此时报 `ConfigError`。
 - 队列不做磁盘持久化：进程退出时队列数据随 `Manager` 一起释放。需要跨运行续跑时，把断点写入外部存储，由 `start_tasks()` 在下次启动时恢复。
 - 资源句柄、浏览器对象、数据库连接不要放进 `Task.payload` 或 `Request.meta`；会话状态放 `ctx.session.user`，进程内可用。

@@ -23,10 +23,6 @@ class UsageError(PcrawlError):
     """Command line invocation problem reported without a traceback."""
 
 
-class QueueError(PcrawlError):
-    """Task queue operation failed."""
-
-
 class WorkerError(PcrawlError):
     """A worker process or thread stopped with an unexpected failure."""
 

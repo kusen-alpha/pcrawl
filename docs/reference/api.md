@@ -114,7 +114,7 @@ Request(
 | `copy(**changes)` | 复制并覆盖字段 |
 | `to_dict()` / `from_dict()` | 队列序列化；bytes body 会 base64 编码 |
 
-`thread` / `process` 模式要求 `callback` 与 `errback` 是字符串、模块级函数或绑定到 spider 的方法。`thread` 模式在 claim 后把绑定方法重绑定到执行 worker，`process` 模式在入队序列化时转换。
+`callback` 与 `errback` 可为字符串、模块级函数、绑定到 spider 的方法，或它们的 `functools.partial`。`thread` 模式在 claim 后把绑定方法与 partial 转换成可解析形式并重绑定到执行 worker；`process` 模式在入队序列化时完成转换，lambda、局部函数和可调用对象在此时报 `ConfigError`。
 
 ### `Response`
 
@@ -130,7 +130,7 @@ Request(
 | `base_url` | 考虑 `<base href>` 的基准地址 |
 | `css(query)` / `xpath(query)` | 选择器快捷方式 |
 | `urljoin(url)` | 基于 `base_url` 拼接 |
-| `follow(url, callback=None, **kwargs)` | 创建新 `Request`，默认继承当前 callback/meta/cb_kwargs/route/priority |
+| `follow(url, callback=None, **kwargs)` | 从当前请求复制出新 `Request`（沿用 headers/errback/meta/cb_kwargs/route/priority/max_retries），method 为 GET、重试计数归零、生成新 id |
 | `follow_all(urls, callback=None, **kwargs)` | 生成多个 `Request` |
 
 `Response.cookies` 只包含当前响应带回的 `Set-Cookie` 头原文：不包含会话此前累积的 cookie，也不提供按键取值。真正参与后续请求的是会话级 CookieJar（`ctx.session.cookies`），由下载器在每次请求时统一应用，详见 [资源会话](../guides/resources.md)。
@@ -212,8 +212,8 @@ pcrawl 侧的约定：
 | `TaskQueue` / `RequestQueue` | 抽象接口：`open` / `close` / `put` / `claim` / `ack` / `nack` / `heartbeat` / `size` |
 | `MemoryTaskQueue(poll_interval=0.05, order="fifo", dedup_ttl=0.0, dedup_capacity=1_000_000)` | 进程内任务队列，`dedup_ttl > 0` 时启用 Task 指纹去重 |
 | `MemoryRequestQueue(poll_interval=0.05, order="fifo", dedup_ttl=86400.0, dedup_capacity=1_000_000)` | 进程内请求队列，带指纹去重 |
-| `SharedMemoryTaskQueue(tasks, lock, *, order="fifo", dedup=None, dedup_ttl=0.0, ...)` | `multiprocessing.Manager` 共享任务队列，`process` 模式使用；`dedup` 为共享指纹表 |
-| `SharedMemoryRequestQueue(requests, lock, dedup, *, order="fifo", ...)` | Manager 共享请求队列，指纹表同样由 `Manager` 保存 |
+| `SharedMemoryTaskQueue(tasks, lock, poll_interval=0.05, order="fifo", *, dedup=None, dedup_ttl=0.0, dedup_capacity=1_000_000, ...)` | `multiprocessing.Manager` 共享任务队列，`process` 模式使用；`dedup` 为共享指纹表 |
+| `SharedMemoryRequestQueue(requests, lock, dedup, poll_interval=0.05, order="fifo", *, dedup_ttl=86400.0, dedup_capacity=1_000_000, ...)` | Manager 共享请求队列，指纹表同样由 `Manager` 保存 |
 
 | 方法 | 说明 |
 | --- | --- |
